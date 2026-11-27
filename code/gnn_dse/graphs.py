@@ -15,6 +15,8 @@ import os
 import networkx as nx
 
 PLACEHOLDER_RE = re.compile(r"\{(__[A-Za-z0-9_]+__[A-Za-z0-9_]*)\}")
+REDUCTION_VAR_RE = re.compile(r"reduction\s*=", re.IGNORECASE)
+REDUCTION_RE = re.compile(r"reduction", re.IGNORECASE)
 
 # json design-point file stem -> gexf file stem, for the one kernel whose
 # names diverge between the two directories.
@@ -38,17 +40,31 @@ def graph_path_for_kernel(graphs_dir, kernel):
     return path
 
 
+def reduction_kind(full_text):
+    """PARALLEL pragmas may carry a 'reduction' modifier alongside the
+    FACTOR=auto{...} placeholder, e.g. '#pragma ACCEL PARALLEL reduction=D
+    FACTOR=auto{__PARA__L5}' (named) or '... reduction FACTOR=auto{...}'
+    (bare). Confirmed by direct inspection -- only PARALLEL pragmas in this
+    corpus carry this modifier. Returns 'named', 'bare', or None."""
+    if REDUCTION_VAR_RE.search(full_text):
+        return "named"
+    if REDUCTION_RE.search(full_text):
+        return "bare"
+    return None
+
+
 def load_kernel_graph(graphs_dir, kernel):
     """Returns (networkx.DiGraph, pragma_nodes) where pragma_nodes is a list of
-    (node_id, varname) for every type==3 node that has a {__VAR__} placeholder
-    in its full_text."""
+    (node_id, varname, reduction_kind) for every type==3 node that has a
+    {__VAR__} placeholder in its full_text."""
     G = nx.read_gexf(graph_path_for_kernel(graphs_dir, kernel))
     pragma_nodes = []
     for n, attrs in G.nodes(data=True):
         if attrs.get("type") != 3:
             continue
-        m = PLACEHOLDER_RE.search(attrs.get("full_text", ""))
+        full_text = attrs.get("full_text", "")
+        m = PLACEHOLDER_RE.search(full_text)
         if m is None:
             continue
-        pragma_nodes.append((n, m.group(1)))
+        pragma_nodes.append((n, m.group(1), reduction_kind(full_text)))
     return G, pragma_nodes

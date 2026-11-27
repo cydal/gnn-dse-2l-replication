@@ -1,8 +1,10 @@
 """Node/edge feature construction, replicating GNN-DSE's extended-ProGraML
 encoding (confirmed against UCLA-VAST's reference implementation).
 
-Node feature layout (158-dim total on the SDX/v18 kernel set used here):
-  [ ntype(4) | ptype(5) | numeric(1) | itype(84) | ftype(8) | btype(56) ]
+Node feature layout (158-dim total on the SDX/v18 kernel set used here,
+exactly matching the HLSyn paper's own Table 3: #nt=4, #pt=7, #it=82,
+#ft=8, #bt=56 for SDX/V1):
+  [ ntype(4) | ptype(7) | numeric(1) | itype(82) | ftype(8) | btype(56) ]
 
 - ntype: one-hot of the gexf 'type' attribute (instruction/var/const/pragma).
 - itype: one-hot of the gexf 'text' attribute (opcode/keyword vocabulary).
@@ -12,8 +14,13 @@ Node feature layout (158-dim total on the SDX/v18 kernel set used here):
   by direct inspection of every point dict in the v18 dataset: pragma
   parameter values are either an int (PARALLEL/TILE factors, and some PIPE
   values) or one of the literal strings '', 'flatten', 'off' (PIPE only).
+  PARALLEL pragmas may additionally carry a 'reduction'/'reduction=X'
+  modifier, which gets its own category rather than falling into the
+  generic int-valued bucket (see graphs.reduction_kind) -- missing this
+  initially undercounted ptype at 5 categories (156-dim total) and caused
+  a real replication-gate failure; see git history.
   Categories: 'None' (non-pragma node), 'AUTO{<>}' (int-valued pragma),
-  '', 'flatten', 'off'.
+  '', 'flatten', 'off', 'REDUCTION' (bare), 'REDUCTION_VAR' (named).
 - numeric: the raw int value when the pragma parameter is an int, else 0.
 
 Edge feature layout: [ onehot(flow) | onehot(position) ], vocab fit on the
@@ -26,7 +33,7 @@ from sklearn.preprocessing import OneHotEncoder
 
 from graphs import load_kernel_graph
 
-PTYPE_CATEGORIES = ["None", "AUTO{<>}", "", "flatten", "off"]
+PTYPE_CATEGORIES = ["None", "AUTO{<>}", "", "flatten", "off", "REDUCTION", "REDUCTION_VAR"]
 PTYPE_INDEX = {c: i for i, c in enumerate(PTYPE_CATEGORIES)}
 
 
@@ -119,14 +126,24 @@ def base_node_features(G, encoders):
     return node_ids, node_index, static
 
 
-def pragma_value_to_ptype_numeric(value):
-    """value is the raw entry from a design's `point` dict (int or str)."""
+def pragma_value_to_ptype_numeric(value, reduction=None):
+    """value is the raw entry from a design's `point` dict (int or str).
+    reduction is 'named'/'bare'/None, from graphs.reduction_kind -- a
+    PARALLEL pragma's reduction modifier takes priority over the plain
+    AUTO{<>}/literal categorization (confirmed: only PARALLEL pragmas with
+    FACTOR=auto{...} carry this modifier in this corpus, and the FACTOR
+    value is always an int when present)."""
     if isinstance(value, bool):
         # json bools are a subtype of int in python; HLSyn point values are
         # never actually bool, but guard anyway.
         value = int(value)
+    numeric = float(value) if isinstance(value, int) else 0.0
+    if reduction == "named":
+        return "REDUCTION_VAR", numeric
+    if reduction == "bare":
+        return "REDUCTION", numeric
     if isinstance(value, int):
-        return "AUTO{<>}", float(value)
+        return "AUTO{<>}", numeric
     if value in PTYPE_INDEX:
         return value, 0.0
     # unseen literal string pragma value; fall back to the 'off' bucket's
@@ -141,10 +158,10 @@ def build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoder
     ptype_numeric = np.zeros((n, ptype_dim + 1), dtype=np.float32)
     ptype_numeric[:, PTYPE_INDEX["None"]] = 1.0  # default: non-pragma node
 
-    for node_id, varname in pragma_nodes:
+    for node_id, varname, reduction in pragma_nodes:
         i = node_index[node_id]
         ptype_numeric[i] = 0.0
-        ptype_cat, numeric = pragma_value_to_ptype_numeric(point.get(varname))
+        ptype_cat, numeric = pragma_value_to_ptype_numeric(point.get(varname), reduction)
         ptype_numeric[i, PTYPE_INDEX[ptype_cat]] = 1.0
         ptype_numeric[i, ptype_dim] = numeric
 
