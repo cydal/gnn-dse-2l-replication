@@ -1,0 +1,219 @@
+"""Train and evaluate GNN-DSE-2L on HLSyn SDX (v18), official kernels_inductive
+split, replicating configs_for_reproducibility/gnn_dse_2L_v1_{r,c}.txt.
+
+Usage:
+  python train.py --task regression --epochs 1000
+  python train.py --task classification --epochs 1000
+"""
+import argparse
+import json
+import math
+import os
+import pickle
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.loader import DataLoader
+
+sys.path.insert(0, os.path.dirname(__file__))
+from dataset import REGRESSION_TARGETS, build_dataset, speedup_log2_to_perf
+from model import GNN_DSE_2L
+
+DATA_ROOT = os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "data"
+)
+DESIGNS_DIR = os.path.join(DATA_ROOT, "designs", "v18")
+GRAPHS_DIR = os.path.join(DATA_ROOT, "graphs")
+CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "cache")
+
+
+def get_device():
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def load_or_build_dataset(task, force_regen=False):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cache_path = os.path.join(CACHE_DIR, f"splits_{task}.pkl")
+    if os.path.exists(cache_path) and not force_regen:
+        with open(cache_path, "rb") as f:
+            return pickle.load(f)
+    encoders, splits = build_dataset(DESIGNS_DIR, GRAPHS_DIR, task=task)
+    with open(cache_path, "wb") as f:
+        pickle.dump((encoders, splits), f)
+    return encoders, splits
+
+
+def to_loader(examples, batch_size, shuffle):
+    data_list = [e.data for e in examples]
+    return DataLoader(data_list, batch_size=batch_size, shuffle=shuffle)
+
+
+def regression_step(model, batch, device):
+    batch = batch.to(device)
+    out = model(batch.x, batch.edge_index, batch.batch)
+    losses = {}
+    for i, t in enumerate(REGRESSION_TARGETS):
+        pred = out[t]
+        target = batch.y[:, i]
+        losses[t] = F.mse_loss(pred, target)
+    total = sum(losses.values())
+    return total, losses, out
+
+
+def classification_step(model, batch, device):
+    batch = batch.to(device)
+    out = model(batch.x, batch.edge_index, batch.batch)
+    logits = out["valid"]
+    target = batch.y[:, 0]
+    loss = F.binary_cross_entropy_with_logits(logits, target)
+    return loss, logits, target
+
+
+@torch.no_grad()
+def evaluate_regression(model, loader, device):
+    model.eval()
+    sums = {t: 0.0 for t in REGRESSION_TARGETS}
+    n = 0
+    perf_sq_err_raw = 0.0
+    for batch in loader:
+        batch = batch.to(device)
+        out = model(batch.x, batch.edge_index, batch.batch)
+        bsz = batch.y.size(0)
+        n += bsz
+        for i, t in enumerate(REGRESSION_TARGETS):
+            sums[t] += F.mse_loss(out[t], batch.y[:, i], reduction="sum").item()
+        perf_pred_raw = speedup_log2_to_perf(out["perf"].double())
+        perf_true_raw = batch.raw_perf.squeeze(-1).double()
+        perf_sq_err_raw += ((perf_pred_raw - perf_true_raw) ** 2).sum().item()
+    rmse = {t: math.sqrt(sums[t] / n) for t in REGRESSION_TARGETS}
+    rmse["ALL"] = sum(rmse.values())
+    rmse["perf_raw_rmse"] = math.sqrt(perf_sq_err_raw / n)
+    return rmse
+
+
+@torch.no_grad()
+def evaluate_classification(model, loader, device):
+    model.eval()
+    correct, n, tp, fp, fn = 0, 0, 0, 0, 0
+    for batch in loader:
+        batch = batch.to(device)
+        out = model(batch.x, batch.edge_index, batch.batch)
+        pred = (torch.sigmoid(out["valid"]) >= 0.5).float()
+        target = batch.y[:, 0]
+        correct += (pred == target).sum().item()
+        tp += ((pred == 1) & (target == 1)).sum().item()
+        fp += ((pred == 1) & (target == 0)).sum().item()
+        fn += ((pred == 0) & (target == 1)).sum().item()
+        n += target.size(0)
+    acc = correct / n
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    return {"accuracy": acc, "precision": precision, "recall": recall, "f1": f1}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task", choices=["regression", "classification"], required=True)
+    ap.add_argument("--epochs", type=int, default=200)
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--weight_decay", type=float, default=0.01)
+    ap.add_argument("--patience", type=int, default=30)
+    ap.add_argument("--force_regen", action="store_true")
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    device = get_device()
+    print(f"device: {device}")
+
+    encoders, splits = load_or_build_dataset(args.task, force_regen=args.force_regen)
+    print(
+        f"train={len(splits['train'])} val={len(splits['val'])} "
+        f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"
+    )
+    print(f"node feature dim: {encoders.node_dim}, edge feature dim: {encoders.edge_dim}")
+
+    targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
+    model = GNN_DSE_2L(in_dim=encoders.node_dim, targets=targets).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+
+    train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
+    val_loader = to_loader(splits["val"], args.batch_size, shuffle=False)
+    trans_test_loader = to_loader(splits["trans_test"], args.batch_size, shuffle=False)
+    ind_test_loader = to_loader(splits["ind_test"], args.batch_size, shuffle=False)
+
+    best_val = float("inf")
+    best_state = None
+    epochs_no_improve = 0
+
+    for epoch in range(args.epochs):
+        model.train()
+        t0 = time.time()
+        total_loss = 0.0
+        n_batches = 0
+        for batch in train_loader:
+            opt.zero_grad()
+            if args.task == "regression":
+                loss, _, _ = regression_step(model, batch, device)
+            else:
+                loss, _, _ = classification_step(model, batch, device)
+            loss.backward()
+            opt.step()
+            total_loss += loss.item()
+            n_batches += 1
+
+        if args.task == "regression":
+            val_metrics = evaluate_regression(model, val_loader, device)
+            val_score = val_metrics["ALL"]
+            msg = f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_ALL_rmse={val_score:.4f}"
+        else:
+            val_metrics = evaluate_classification(model, val_loader, device)
+            val_score = -val_metrics["f1"]
+            msg = f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_f1={val_metrics['f1']:.4f}"
+
+        print(f"{msg} ({time.time() - t0:.1f}s)")
+
+        if val_score < best_val:
+            best_val = val_score
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+            if epochs_no_improve >= args.patience:
+                print(f"early stopping at epoch {epoch}")
+                break
+
+    model.load_state_dict(best_state)
+
+    if args.task == "regression":
+        trans_metrics = evaluate_regression(model, trans_test_loader, device)
+        ind_metrics = evaluate_regression(model, ind_test_loader, device)
+    else:
+        trans_metrics = evaluate_classification(model, trans_test_loader, device)
+        ind_metrics = evaluate_classification(model, ind_test_loader, device)
+
+    print("=== Trans test ===")
+    print(json.dumps(trans_metrics, indent=2))
+    print("=== Ind test ===")
+    print(json.dumps(ind_metrics, indent=2))
+
+    out_path = args.out or os.path.join(
+        os.path.dirname(__file__), "..", "..", "notes", f"results_{args.task}.json"
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        json.dump({"trans_test": trans_metrics, "ind_test": ind_metrics}, f, indent=2)
+    print(f"wrote {out_path}")
+
+
+if __name__ == "__main__":
+    main()
