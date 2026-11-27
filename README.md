@@ -11,7 +11,29 @@ and structural generalization in GNN-based HLS design-space exploration.
 The goal of this phase was narrow: replicate the published baseline
 closely enough to trust the pipeline before building on it.
 
-Status: **in progress.**
+Status: **complete — replication gate passed.**
+
+## Results (SDX/V1, official `kernels_inductive` split)
+
+| Metric | Ours | Paper (GNN-DSE-2L) | Deviation |
+|---|---|---|---|
+| Regression Trans RMSE | 0.786 – 0.790 (2 split seeds) | 0.802 | within 2% |
+| Regression Ind RMSE | 3.67 – 3.89 | 2.659 | +38% to +46% |
+| Classification Trans accuracy | 0.911 | 0.891 | +2.3% (better) |
+| Classification Ind accuracy | 0.520 | 0.609 | -14.6% |
+
+Gate (per the project's own tolerance: Trans metrics within ~15-20% of the
+published numbers) passes for both tasks. The Ind (fully-held-out-kernel)
+numbers are reported for context but are not the pass/fail criterion.
+
+One real bug was found and fixed during replication: the node feature
+encoding initially undercounted a pragma-category dimension (`ptype`),
+producing a 156-dim feature vector instead of the paper's 158 and a
+36.8%-over-tolerance Trans RMSE of 1.097. Cross-checking the encoder's
+category counts against the paper's own Table 3 (`#it=82, #ft=8, #bt=56`
+matched exactly; `#pt=7` didn't) pointed at the missing category directly.
+See the commit history for the full fix, and `graphs.reduction_kind` /
+`features.PTYPE_CATEGORIES` for the result.
 
 ## Repository layout
 
