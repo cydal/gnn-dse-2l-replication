@@ -43,15 +43,14 @@ def load_or_build_dataset(task, force_regen=False):
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
-    encoders, splits = build_dataset(DESIGNS_DIR, GRAPHS_DIR, task=task)
+    encoders, graph_assets, splits = build_dataset(DESIGNS_DIR, GRAPHS_DIR, task=task)
     with open(cache_path, "wb") as f:
-        pickle.dump((encoders, splits), f)
-    return encoders, splits
+        pickle.dump((encoders, graph_assets, splits), f)
+    return encoders, graph_assets, splits
 
 
-def to_loader(examples, batch_size, shuffle):
-    data_list = [e.data for e in examples]
-    return DataLoader(data_list, batch_size=batch_size, shuffle=shuffle)
+def to_loader(dataset, batch_size, shuffle):
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
 
 def regression_step(model, batch, device):
@@ -135,7 +134,7 @@ def main():
     device = get_device()
     print(f"device: {device}")
 
-    encoders, splits = load_or_build_dataset(args.task, force_regen=args.force_regen)
+    encoders, graph_assets, splits = load_or_build_dataset(args.task, force_regen=args.force_regen)
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
         f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"

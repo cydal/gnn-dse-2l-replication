@@ -20,14 +20,25 @@ GNN-DSE baseline (confirmed against UCLA-VAST's code, not guessed):
   and take 15% -> val, 15% -> "transductive test" (== the paper's Trans
   test number), remaining 70% -> train. Train/val/transductive-test pools
   are the union across all train kernels.
+
+Memory note: a design point's node feature matrix is >99% identical to
+every other design point of the same kernel (only the handful of pragma
+node rows differ). We therefore store, per kernel, ONE shared static
+feature/edge tensor set (`GraphAssets`), and per design point only the
+tiny `point` dict + label; the full (N, node_dim) matrix is materialized
+lazily in `LazyDesignPointDataset.__getitem__`. Materializing eagerly for
+all ~9-28k design points blew past this machine's 18GB of RAM (multi-GB
+pickles, swapping to a crawl) -- lazy construction keeps resident memory
+to a few tens of MB regardless of dataset size.
 """
 import json
 import os
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import torch
+from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
 from features import base_node_features, build_edge_index_attr, build_node_matrix, fit_encoders
@@ -72,64 +83,114 @@ def load_design_points(designs_dir, kernel):
 
 
 @dataclass
-class DesignPointExample:
+class GraphAssets:
+    kernel: str
+    node_ids: list
+    node_index: dict
+    static: np.ndarray  # (N, ntype+itype+ftype+btype)
+    pragma_nodes: list  # [(node_id, varname), ...]
+    edge_index: torch.Tensor
+    edge_attr: torch.Tensor
+
+
+@dataclass
+class DesignPointRecord:
     kernel: str
     key: str
-    data: Data
+    point: dict
+    y: torch.Tensor  # (1, n_targets)
+    raw_perf: float = None
 
 
-def build_examples_for_kernel(designs_dir, graph_cache, encoders, kernel, task):
-    G, pragma_nodes = graph_cache[kernel]
-    node_ids, node_index, static = base_node_features(G, encoders)
-    edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
-    edge_index_t = torch.from_numpy(edge_index)
-    edge_attr_t = torch.from_numpy(edge_attr)
+def build_graph_assets(graphs_dir, kernels, encoders, graph_cache):
+    assets = {}
+    for kernel in kernels:
+        G, pragma_nodes = graph_cache[kernel]
+        node_ids, node_index, static = base_node_features(G, encoders)
+        edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
+        assets[kernel] = GraphAssets(
+            kernel=kernel,
+            node_ids=node_ids,
+            node_index=node_index,
+            static=static,
+            pragma_nodes=pragma_nodes,
+            edge_index=torch.from_numpy(edge_index),
+            edge_attr=torch.from_numpy(edge_attr),
+        )
+    return assets
 
-    examples = []
+
+def build_records_for_kernel(designs_dir, kernel, task):
+    records = []
     for key, point, obj in load_design_points(designs_dir, kernel):
         perf = float(obj.get("perf", 0.0))
         if task == "regression" and perf < MIN_ALLOWED_LATENCY:
             continue
-
-        x = build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoders)
-        x_t = torch.from_numpy(x)
-
-        data = Data(x=x_t, edge_index=edge_index_t, edge_attr=edge_attr_t)
-        data.kernel = kernel
-        data.key = key
 
         if task == "regression":
             res_util = obj.get("res_util", {})
             y = [perf_to_speedup_log2(perf)] + [
                 float(res_util.get(t, 0.0)) for t in REGRESSION_TARGETS[1:]
             ]
-            data.y = torch.tensor([y], dtype=torch.float32)
-            data.raw_perf = torch.tensor([perf], dtype=torch.float32)
+            y_t = torch.tensor([y], dtype=torch.float32)
+            records.append(
+                DesignPointRecord(kernel=kernel, key=key, point=point, y=y_t, raw_perf=perf)
+            )
         else:
             label = 1.0 if perf >= MIN_ALLOWED_LATENCY else 0.0
-            data.y = torch.tensor([[label]], dtype=torch.float32)
+            y_t = torch.tensor([[label]], dtype=torch.float32)
+            records.append(DesignPointRecord(kernel=kernel, key=key, point=point, y=y_t))
+    return records
 
-        examples.append(DesignPointExample(kernel=kernel, key=key, data=data))
-    return examples
+
+class LazyDesignPointDataset(Dataset):
+    """torch Dataset of DesignPointRecord that materializes a PyG Data object
+    on access, sharing each kernel's static node/edge tensors."""
+
+    def __init__(self, records, graph_assets, encoders):
+        self.records = records
+        self.graph_assets = graph_assets
+        self.encoders = encoders
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, idx):
+        rec = self.records[idx]
+        assets = self.graph_assets[rec.kernel]
+        x = build_node_matrix(
+            assets.node_ids, assets.node_index, assets.static, assets.pragma_nodes,
+            rec.point, self.encoders,
+        )
+        data = Data(
+            x=torch.from_numpy(x),
+            edge_index=assets.edge_index,
+            edge_attr=assets.edge_attr,
+        )
+        data.y = rec.y
+        if rec.raw_perf is not None:
+            data.raw_perf = torch.tensor([rec.raw_perf], dtype=torch.float32)
+        return data
 
 
 def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None):
-    """Returns (encoders, splits) where splits = {'train','val','trans_test','ind_test'}
-    each a list[DesignPointExample]."""
+    """Returns (encoders, graph_assets, splits) where splits = {'train','val',
+    'trans_test','ind_test'}, each a LazyDesignPointDataset."""
     if kernels is None:
         kernels = kernel_names(designs_dir)
 
     encoders, graph_cache = fit_encoders(graphs_dir, kernels)
+    graph_assets = build_graph_assets(graphs_dir, kernels, encoders, graph_cache)
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]
     test_kernels = [k for k in kernels if k in IND_TEST_KERNELS]
 
-    train, val, trans_test, ind_test = [], [], [], []
+    train_rec, val_rec, trans_test_rec, ind_test_rec = [], [], [], []
 
     rng = random.Random(SPLIT_SEED)
     for kernel in train_kernels:
-        examples = build_examples_for_kernel(designs_dir, graph_cache, encoders, kernel, task)
-        idx = list(range(len(examples)))
+        records = build_records_for_kernel(designs_dir, kernel, task)
+        idx = list(range(len(records)))
         rng.shuffle(idx)
         n = len(idx)
         n_val = int(n * VAL_RATIO_IN_TRAIN_KERNELS)
@@ -137,13 +198,18 @@ def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None):
         val_idx = idx[:n_val]
         test_idx = idx[n_val:n_val + n_test]
         train_idx = idx[n_val + n_test:]
-        val.extend(examples[i] for i in val_idx)
-        trans_test.extend(examples[i] for i in test_idx)
-        train.extend(examples[i] for i in train_idx)
+        val_rec.extend(records[i] for i in val_idx)
+        trans_test_rec.extend(records[i] for i in test_idx)
+        train_rec.extend(records[i] for i in train_idx)
 
     for kernel in test_kernels:
-        examples = build_examples_for_kernel(designs_dir, graph_cache, encoders, kernel, task)
-        ind_test.extend(examples)
+        records = build_records_for_kernel(designs_dir, kernel, task)
+        ind_test_rec.extend(records)
 
-    splits = {"train": train, "val": val, "trans_test": trans_test, "ind_test": ind_test}
-    return encoders, splits
+    splits = {
+        "train": LazyDesignPointDataset(train_rec, graph_assets, encoders),
+        "val": LazyDesignPointDataset(val_rec, graph_assets, encoders),
+        "trans_test": LazyDesignPointDataset(trans_test_rec, graph_assets, encoders),
+        "ind_test": LazyDesignPointDataset(ind_test_rec, graph_assets, encoders),
+    }
+    return encoders, graph_assets, splits
