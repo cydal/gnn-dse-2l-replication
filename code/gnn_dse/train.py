@@ -56,7 +56,7 @@ def to_loader(examples, batch_size, shuffle):
 
 def regression_step(model, batch, device):
     batch = batch.to(device)
-    out = model(batch.x, batch.edge_index, batch.batch)
+    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
     losses = {}
     for i, t in enumerate(REGRESSION_TARGETS):
         pred = out[t]
@@ -68,7 +68,7 @@ def regression_step(model, batch, device):
 
 def classification_step(model, batch, device):
     batch = batch.to(device)
-    out = model(batch.x, batch.edge_index, batch.batch)
+    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
     logits = out["valid"]
     target = batch.y[:, 0]
     loss = F.binary_cross_entropy_with_logits(logits, target)
@@ -83,13 +83,13 @@ def evaluate_regression(model, loader, device):
     perf_sq_err_raw = 0.0
     for batch in loader:
         batch = batch.to(device)
-        out = model(batch.x, batch.edge_index, batch.batch)
+        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
         bsz = batch.y.size(0)
         n += bsz
         for i, t in enumerate(REGRESSION_TARGETS):
             sums[t] += F.mse_loss(out[t], batch.y[:, i], reduction="sum").item()
-        perf_pred_raw = speedup_log2_to_perf(out["perf"].double())
-        perf_true_raw = batch.raw_perf.squeeze(-1).double()
+        perf_pred_raw = speedup_log2_to_perf(out["perf"].float())
+        perf_true_raw = batch.raw_perf.squeeze(-1).float()
         perf_sq_err_raw += ((perf_pred_raw - perf_true_raw) ** 2).sum().item()
     rmse = {t: math.sqrt(sums[t] / n) for t in REGRESSION_TARGETS}
     rmse["ALL"] = sum(rmse.values())
@@ -103,7 +103,7 @@ def evaluate_classification(model, loader, device):
     correct, n, tp, fp, fn = 0, 0, 0, 0, 0
     for batch in loader:
         batch = batch.to(device)
-        out = model(batch.x, batch.edge_index, batch.batch)
+        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
         pred = (torch.sigmoid(out["valid"]) >= 0.5).float()
         target = batch.y[:, 0]
         correct += (pred == target).sum().item()
@@ -143,7 +143,7 @@ def main():
     print(f"node feature dim: {encoders.node_dim}, edge feature dim: {encoders.edge_dim}")
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
-    model = GNN_DSE_2L(in_dim=encoders.node_dim, targets=targets).to(device)
+    model = GNN_DSE_2L(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)

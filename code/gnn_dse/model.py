@@ -41,23 +41,24 @@ class MLP(nn.Module):
 
 
 class GNN_DSE_2L(nn.Module):
-    def __init__(self, in_dim, targets, num_layers=2, hidden=HIDDEN):
+    def __init__(self, in_dim, edge_dim, targets, num_layers=2, hidden=HIDDEN):
         super().__init__()
         self.targets = targets
-        self.conv_first = TransformerConv(in_dim, hidden, heads=1)
+        self.conv_first = TransformerConv(in_dim, hidden, heads=1, edge_dim=edge_dim)
         self.conv_layers = nn.ModuleList(
-            TransformerConv(hidden, hidden, heads=1) for _ in range(num_layers - 1)
+            TransformerConv(hidden, hidden, heads=1, edge_dim=edge_dim)
+            for _ in range(num_layers - 1)
         )
         self.jkn = JumpingKnowledge("max")
         gate_nn = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
         self.glob = GlobalAttention(gate_nn)
         self.mlps = nn.ModuleDict({t: MLP() for t in targets})
 
-    def forward(self, x, edge_index, batch):
-        h = F.elu(self.conv_first(x, edge_index))
+    def forward(self, x, edge_index, edge_attr, batch):
+        h = F.elu(self.conv_first(x, edge_index, edge_attr=edge_attr))
         layer_outs = [h]
         for conv in self.conv_layers:
-            h = F.elu(conv(h, edge_index))
+            h = F.elu(conv(h, edge_index, edge_attr=edge_attr))
             layer_outs.append(h)
         h = self.jkn(layer_outs)
         g = self.glob(h, batch)
