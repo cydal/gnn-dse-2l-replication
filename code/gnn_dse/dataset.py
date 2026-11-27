@@ -173,7 +173,7 @@ class LazyDesignPointDataset(Dataset):
         return data
 
 
-def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None):
+def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset."""
     if kernels is None:
@@ -187,7 +187,7 @@ def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None):
 
     train_rec, val_rec, trans_test_rec, ind_test_rec = [], [], [], []
 
-    rng = random.Random(SPLIT_SEED)
+    rng = random.Random(split_seed)
     for kernel in train_kernels:
         records = build_records_for_kernel(designs_dir, kernel, task)
         idx = list(range(len(records)))

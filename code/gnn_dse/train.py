@@ -40,13 +40,15 @@ def get_device():
     return torch.device("cpu")
 
 
-def load_or_build_dataset(task, force_regen=False):
+def load_or_build_dataset(task, split_seed, force_regen=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR, f"splits_{task}.pkl")
+    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}.pkl")
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
-    encoders, graph_assets, splits = build_dataset(DESIGNS_DIR, GRAPHS_DIR, task=task)
+    encoders, graph_assets, splits = build_dataset(
+        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed
+    )
     with open(cache_path, "wb") as f:
         pickle.dump((encoders, graph_assets, splits), f)
     return encoders, graph_assets, splits
@@ -130,6 +132,7 @@ def main():
     ap.add_argument("--patience", type=int, default=30)
     ap.add_argument("--force_regen", action="store_true")
     ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--split_seed", type=int, default=123, help="seed for the kernels_inductive train/val/trans_test split")
     ap.add_argument("--out", default=None)
     ap.add_argument("--checkpoint", default=None, help="path to periodic checkpoint .pt file")
     ap.add_argument("--checkpoint_every", type=int, default=5)
@@ -140,7 +143,9 @@ def main():
     device = get_device()
     print(f"device: {device}")
 
-    encoders, graph_assets, splits = load_or_build_dataset(args.task, force_regen=args.force_regen)
+    encoders, graph_assets, splits = load_or_build_dataset(
+        args.task, args.split_seed, force_regen=args.force_regen
+    )
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
         f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"
@@ -162,7 +167,8 @@ def main():
     start_epoch = 0
 
     ckpt_path = args.checkpoint or os.path.join(
-        os.path.dirname(__file__), "..", "..", "cache", f"ckpt_{args.task}.pt"
+        os.path.dirname(__file__), "..", "..", "cache",
+        f"ckpt_{args.task}_seed{args.split_seed}.pt",
     )
     if args.resume and os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
@@ -232,7 +238,8 @@ def main():
     model.load_state_dict(best_state)
 
     best_model_path = os.path.join(
-        os.path.dirname(__file__), "..", "..", "notes", f"best_model_{args.task}.pt"
+        os.path.dirname(__file__), "..", "..", "notes",
+        f"best_model_{args.task}_seed{args.split_seed}.pt",
     )
     torch.save({"model_state": best_state, "best_val": best_val, "args": vars(args)}, best_model_path)
     print(f"saved best model -> {best_model_path}")
