@@ -6,12 +6,15 @@ Usage:
   python train.py --task classification --epochs 1000
 """
 import argparse
+import functools
 import json
 import math
 import os
 import pickle
 import sys
 import time
+
+print = functools.partial(print, flush=True)
 
 import torch
 import torch.nn.functional as F
@@ -128,6 +131,9 @@ def main():
     ap.add_argument("--force_regen", action="store_true")
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--checkpoint", default=None, help="path to periodic checkpoint .pt file")
+    ap.add_argument("--checkpoint_every", type=int, default=5)
+    ap.add_argument("--resume", action="store_true", help="resume from --checkpoint if it exists")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -153,8 +159,23 @@ def main():
     best_val = float("inf")
     best_state = None
     epochs_no_improve = 0
+    start_epoch = 0
 
-    for epoch in range(args.epochs):
+    ckpt_path = args.checkpoint or os.path.join(
+        os.path.dirname(__file__), "..", "..", "cache", f"ckpt_{args.task}.pt"
+    )
+    if args.resume and os.path.exists(ckpt_path):
+        ckpt = torch.load(ckpt_path, map_location=device)
+        model.load_state_dict(ckpt["model_state"])
+        opt.load_state_dict(ckpt["opt_state"])
+        best_val = ckpt["best_val"]
+        best_state = ckpt["best_state"]
+        epochs_no_improve = ckpt["epochs_no_improve"]
+        start_epoch = ckpt["epoch"] + 1
+        torch.set_rng_state(ckpt["rng_state"])
+        print(f"resumed from {ckpt_path} at epoch {start_epoch} (best_val={best_val:.4f})")
+
+    for epoch in range(start_epoch, args.epochs):
         model.train()
         t0 = time.time()
         total_loss = 0.0
@@ -191,7 +212,30 @@ def main():
                 print(f"early stopping at epoch {epoch}")
                 break
 
+        if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
+            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state": model.state_dict(),
+                    "opt_state": opt.state_dict(),
+                    "best_val": best_val,
+                    "best_state": best_state,
+                    "epochs_no_improve": epochs_no_improve,
+                    "rng_state": torch.get_rng_state(),
+                    "args": vars(args),
+                },
+                ckpt_path,
+            )
+            print(f"checkpoint saved at epoch {epoch} -> {ckpt_path}")
+
     model.load_state_dict(best_state)
+
+    best_model_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "notes", f"best_model_{args.task}.pt"
+    )
+    torch.save({"model_state": best_state, "best_val": best_val, "args": vars(args)}, best_model_path)
+    print(f"saved best model -> {best_model_path}")
 
     if args.task == "regression":
         trans_metrics = evaluate_regression(model, trans_test_loader, device)
