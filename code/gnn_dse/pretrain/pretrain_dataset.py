@@ -5,13 +5,22 @@ notes/QUESTIONS.md, "Pretraining-corpus featurization" entry) so the
 pretrained encoder's input width exactly matches fine-tuning's, allowing a
 full-stack weight transplant.
 
-No caching of computed tensors across epochs: each `__getitem__` re-parses
-the small on-disk `.pb` file and rebuilds features from scratch. Slightly
-more CPU per epoch, but this project has hit a real RAM-thrashing bug
-before from eagerly materializing per-example tensors (see `dataset.py`'s
-module docstring) -- avoiding that risk here by construction, since this
-corpus (up to 20K distinct graphs, not 37-kernel near-duplicates) would
-make an eager cache considerably larger than that earlier incident.
+**On-disk feature cache** (`<name>.ProgramGraph.pb.featcache.pt`, written
+next to each sampled `.pb`): protobuf-parsing + per-node one-hot encoding
++ loop/memory-alias detection are all deterministic given a graph and the
+(fixed) HLSyn encoders, so recomputing them on every single epoch was pure
+waste -- confirmed as the actual bottleneck (GPU sitting near 0% util
+while 4 CPU workers sat pinned at 100%, see notes/STATUS.md). Caching this
+is safe memory-wise unlike the earlier RAM-thrashing bug this project hit
+(see `dataset.py`'s module docstring): that bug was ~28K *design points*
+eagerly duplicating the same ~37 underlying graphs in RAM; here every one
+of the ~10K graphs is genuinely distinct, so a cache is proportional to
+real data size, not duplicated, and it lives on disk, not resident RAM --
+estimated ~5-6GB for 10K graphs, trivial against this box's 69GB free
+disk. Only the parts that are deterministic per-graph are cached (node/edge
+tensors, the networkx graph itself, loop/alias structural info); mask
+region and edge-pair sampling stay randomized per access, as intended for
+augmentation diversity across epochs.
 """
 import glob
 import os
@@ -37,6 +46,7 @@ from mask_and_pairs import choose_mask_region, sample_edge_pairs  # noqa: E402
 
 MAX_NODES = 4000  # skip pathologically large graphs (keeps batches/VRAM predictable on a single T4)
 MIN_NODES = 6  # need enough nodes for a meaningful mask region
+CACHE_SUFFIX = ".featcache.pt"
 
 
 class PretrainData(Data):
@@ -48,6 +58,64 @@ class PretrainData(Data):
         if key in ("mask_indices", "pair_src", "pair_dst"):
             return self.num_nodes
         return super().__inc__(key, value, *args, **kwargs)
+
+
+def compute_graph_assets(path, encoders):
+    """The deterministic, expensive-once part: parse the .pb, featurize,
+    detect loops/memory-alias. Returns a plain dict (picklable, used both
+    as the disk-cache payload and the in-memory return value).
+
+    Checks node count against MIN/MAX_NODES *immediately after parsing*
+    (parsing itself is cheap and linear; it's the per-node one-hot loop in
+    `base_node_features` and the O(mem_nodes^2) memory-alias search below
+    that blow up) and returns a lightweight `{"skip": True}` payload
+    without doing any of that work for oversized graphs. This matters in
+    practice: the sampled corpus includes a few dozen multi-megabyte files
+    (up to 29MB, tens of thousands of nodes -- large Linux-kernel/
+    TensorFlow compilation units) that would otherwise each take minutes
+    and stall a whole worker process. The skip decision is cached too, so
+    it's only paid once per oversized graph, not once per epoch."""
+    with open(path, "rb") as f:
+        pb_bytes = f.read()
+    G = load_programl_graph(pb_bytes)
+    n = G.number_of_nodes()
+    if not (MIN_NODES <= n <= MAX_NODES):
+        return {"skip": True, "num_nodes": n, "node_dim": encoders.node_dim, "edge_dim": encoders.edge_dim}
+
+    node_ids, node_index, static = base_node_features(G, encoders)
+    x = build_node_matrix(node_ids, node_index, static, [], {}, encoders)
+    edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
+
+    loops = find_natural_loops(G)
+    lc_edges = label_loop_carried_edges(G, loops)
+    alias_pairs = find_memory_alias_pairs(G)
+
+    return {
+        "G": G,
+        "node_index": node_index,
+        "x": torch.from_numpy(x),
+        "edge_index": torch.from_numpy(edge_index),
+        "edge_attr": torch.from_numpy(edge_attr),
+        "loops": loops,
+        "lc_edges": lc_edges,
+        "alias_pairs": alias_pairs,
+        "node_dim": encoders.node_dim,
+        "edge_dim": encoders.edge_dim,
+    }
+
+
+def load_or_compute_graph_assets(path, encoders, force_recompute=False):
+    cache_path = path + CACHE_SUFFIX
+    if not force_recompute and os.path.exists(cache_path):
+        try:
+            payload = torch.load(cache_path, weights_only=False)
+            if payload.get("node_dim") == encoders.node_dim and payload.get("edge_dim") == encoders.edge_dim:
+                return payload
+        except Exception:
+            pass  # fall through and recompute a fresh cache file
+    payload = compute_graph_assets(path, encoders)
+    torch.save(payload, cache_path)
+    return payload
 
 
 class ProgramlPretrainDataset(Dataset):
@@ -67,24 +135,17 @@ class ProgramlPretrainDataset(Dataset):
         return len(self.paths)
 
     def __getitem__(self, idx):
-        for attempt in range(5):
+        for attempt in range(10):
             path = self.paths[(idx + attempt) % len(self.paths)]
-            with open(path, "rb") as f:
-                pb_bytes = f.read()
-            G = load_programl_graph(pb_bytes)
-            n = G.number_of_nodes()
-            if MIN_NODES <= n <= MAX_NODES:
+            assets = load_or_compute_graph_assets(path, self.encoders)
+            if not assets.get("skip"):
                 break
         else:
             raise RuntimeError(f"no usable graph found near index {idx}")
 
-        node_ids, node_index, static = base_node_features(G, self.encoders)
-        x = build_node_matrix(node_ids, node_index, static, [], {}, self.encoders)
-        edge_index, edge_attr = build_edge_index_attr(G, node_index, self.encoders)
-
-        loops = find_natural_loops(G)
-        lc_edges = label_loop_carried_edges(G, loops)
-        alias_pairs = find_memory_alias_pairs(G)
+        G = assets["G"]
+        node_index = assets["node_index"]
+        loops, lc_edges, alias_pairs = assets["loops"], assets["lc_edges"], assets["alias_pairs"]
 
         region = choose_mask_region(G, loops, self.rng)
         mask_indices = torch.tensor([node_index[n] for n in region], dtype=torch.long)
@@ -100,13 +161,13 @@ class ProgramlPretrainDataset(Dataset):
             pair_label = torch.zeros(0, dtype=torch.long)
 
         data = PretrainData(
-            x=torch.from_numpy(x),
-            edge_index=torch.from_numpy(edge_index),
-            edge_attr=torch.from_numpy(edge_attr),
+            x=assets["x"],
+            edge_index=assets["edge_index"],
+            edge_attr=assets["edge_attr"],
             mask_indices=mask_indices,
             pair_src=pair_src,
             pair_dst=pair_dst,
             pair_label=pair_label,
         )
-        data.num_nodes = x.shape[0]
+        data.num_nodes = assets["x"].shape[0]
         return data

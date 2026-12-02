@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--val_frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--aux_weight", type=float, default=1.0)
+    ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--out", required=True, help="path to save the pretrained encoder state_dict")
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--checkpoint_every", type=int, default=1)
@@ -68,10 +69,12 @@ def main():
     print(f"pretrain corpus: {n} graphs total, train={len(train_idx)} val={len(val_idx)}")
 
     train_loader = DataLoader(
-        torch.utils.data.Subset(full_dataset, train_idx), batch_size=args.batch_size, shuffle=True, num_workers=0,
+        torch.utils.data.Subset(full_dataset, train_idx), batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers, persistent_workers=args.num_workers > 0,
     )
     val_loader = DataLoader(
-        torch.utils.data.Subset(full_dataset, val_idx), batch_size=args.batch_size, shuffle=False, num_workers=0,
+        torch.utils.data.Subset(full_dataset, val_idx), batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, persistent_workers=args.num_workers > 0,
     )
 
     model = PretrainModel(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim).to(device)
