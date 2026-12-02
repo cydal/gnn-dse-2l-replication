@@ -113,10 +113,34 @@ def vicreg_loss(z_masked, z_full, pred, mask_indices, inv_weight=25.0, var_weigh
     }
 
 
-def transplant_encoder_weights(gnn_dse_2l_model, pretrained_encoder_state_dict):
+def transplant_encoder_weights(gnn_dse_2l_model, pretrained_encoder_state_dict, mode="full"):
     """Loads a pretrained `Encoder`'s state_dict (its conv_first/conv_layers/
     jkn weights) into a `model.GNN_DSE_2L` instance's matching flat
     attributes. Returns the `(missing, unexpected)` keys from
-    `load_state_dict` for the caller to sanity-check (expect `missing` to
-    be exactly the pooling/MLP-head params, `unexpected` to be empty)."""
-    return gnn_dse_2l_model.load_state_dict(pretrained_encoder_state_dict, strict=False)
+    `load_state_dict` for the caller to sanity-check.
+
+    mode="full": transplant everything (conv_first + conv_layers + jkn).
+    Requires the pretrained encoder's node_dim AND edge_dim to exactly
+    match this model's (train.py's --encoders_from is how you arrange
+    that for HLSyn's own features).
+
+    mode="conv_layers_only": skip conv_first entirely (its node_dim
+    generally won't match -- that's the whole reason this mode exists),
+    AND skip each conv_layers[i].lin_edge (a `Linear(edge_dim,
+    out_channels)` *separate* from the node-feature projections
+    lin_key/lin_query/lin_value/lin_skip -- confirmed via
+    TransformerConv's own parameter names, not assumed) since edge_dim
+    generally won't match either even though conv_layers' node-feature
+    projections operate in the fixed hidden=512 space and transplant
+    freely regardless of vocab size. Everything else in conv_layers plus
+    jkn (parameterless) transplants normally; conv_first and every
+    lin_edge train from scratch."""
+    if mode == "full":
+        return gnn_dse_2l_model.load_state_dict(pretrained_encoder_state_dict, strict=False)
+    if mode == "conv_layers_only":
+        filtered = {
+            k: v for k, v in pretrained_encoder_state_dict.items()
+            if k.startswith("conv_layers.") and ".lin_edge." not in k
+        }
+        return gnn_dse_2l_model.load_state_dict(filtered, strict=False)
+    raise ValueError(f"unknown transplant mode: {mode!r}")

@@ -40,18 +40,19 @@ def get_device():
     return torch.device("cpu")
 
 
-def load_or_build_dataset(task, split_seed, force_regen=False):
+def load_or_build_dataset(task, split_seed, force_regen=False, encoders=None, encoders_tag=None):
     os.makedirs(CACHE_DIR, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}.pkl")
+    tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
+    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}.pkl")
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
-    encoders, graph_assets, splits = build_dataset(
-        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed
+    built_encoders, graph_assets, splits = build_dataset(
+        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders
     )
     with open(cache_path, "wb") as f:
-        pickle.dump((encoders, graph_assets, splits), f)
-    return encoders, graph_assets, splits
+        pickle.dump((built_encoders, graph_assets, splits), f)
+    return built_encoders, graph_assets, splits
 
 
 def to_loader(dataset, batch_size, shuffle):
@@ -151,6 +152,22 @@ def main():
         "encoder transplants; pooling/MLP heads still train from scratch.",
     )
     ap.add_argument(
+        "--transplant_mode", choices=["full", "conv_layers_only"], default="conv_layers_only",
+        help="with --pretrained_encoder: 'conv_layers_only' (default) transplants only "
+        "conv_layers/jkn (the fixed 512-dim hidden-space part, unaffected by input vocab "
+        "size) and trains conv_first from scratch on HLSyn's own native features -- safe "
+        "whenever the pretraining corpus used a different vocabulary/node_dim than HLSyn's. "
+        "'full' also transplants conv_first, which requires --encoders_from pointing at the "
+        "SAME vocabulary the pretraining run used (dimensions must match exactly).",
+    )
+    ap.add_argument(
+        "--encoders_from", default=None,
+        help="path to a pickled GraphEncoders (e.g. Phase 1.5's "
+        "pretrain_vocab_encoders.pkl) to featurize HLSyn through instead of fitting a "
+        "fresh vocabulary on HLSyn's own graphs. Only meaningful with "
+        "--transplant_mode full.",
+    )
+    ap.add_argument(
         "--select_by", choices=["val", "ind"], default="val",
         help="metric that drives early stopping and the primary saved checkpoint. "
         "'val' (default) matches the paper's own protocol and is what Phase 1's "
@@ -168,8 +185,16 @@ def main():
     device = get_device()
     print(f"device: {device}")
 
+    external_encoders, encoders_tag = None, None
+    if args.encoders_from:
+        with open(args.encoders_from, "rb") as f:
+            external_encoders = pickle.load(f)
+        encoders_tag = "extvocab"
+        print(f"featurizing HLSyn through external encoders from {args.encoders_from}")
+
     encoders, graph_assets, splits = load_or_build_dataset(
-        args.task, args.split_seed, force_regen=args.force_regen
+        args.task, args.split_seed, force_regen=args.force_regen,
+        encoders=external_encoders, encoders_tag=encoders_tag,
     )
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
@@ -184,15 +209,22 @@ def main():
         from pretrain_model import transplant_encoder_weights
 
         ckpt = torch.load(args.pretrained_encoder, map_location=device)
-        if ckpt.get("node_dim") != encoders.node_dim or ckpt.get("edge_dim") != encoders.edge_dim:
+        if args.transplant_mode == "full" and (
+            ckpt.get("node_dim") != encoders.node_dim or ckpt.get("edge_dim") != encoders.edge_dim
+        ):
             raise ValueError(
-                f"--pretrained_encoder was pretrained with node_dim={ckpt.get('node_dim')} "
-                f"edge_dim={ckpt.get('edge_dim')}, but this run's encoders have "
-                f"node_dim={encoders.node_dim} edge_dim={encoders.edge_dim} -- not transplantable."
+                f"--transplant_mode full requires exact dims: pretrained encoder has "
+                f"node_dim={ckpt.get('node_dim')} edge_dim={ckpt.get('edge_dim')}, this run's "
+                f"encoders have node_dim={encoders.node_dim} edge_dim={encoders.edge_dim}. "
+                f"Pass --encoders_from pointing at the pretraining run's own vocabulary "
+                f"(see {ckpt.get('encoders_path')!r}) to featurize HLSyn through the same "
+                f"vocab, or use --transplant_mode conv_layers_only instead."
             )
-        missing, unexpected = transplant_encoder_weights(model, ckpt["encoder_state"])
-        print(f"loaded pretrained encoder from {args.pretrained_encoder}")
-        print(f"  missing keys (expected: pooling/MLP heads, not in pretrained encoder): {missing}")
+        missing, unexpected = transplant_encoder_weights(
+            model, ckpt["encoder_state"], mode=args.transplant_mode
+        )
+        print(f"loaded pretrained encoder from {args.pretrained_encoder} (mode={args.transplant_mode})")
+        print(f"  missing keys: {missing}")
         print(f"  unexpected keys (expected: none): {unexpected}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 

@@ -1,13 +1,29 @@
 """Phase 1.5 Step 2 pretraining: VICReg + typed-edge-classification over
-the sampled ProGraML corpus (see sample_corpus.py), using HLSyn's own
-fitted encoders for featurization (notes/QUESTIONS.md).
+the sampled ProGraML corpus (see sample_corpus.py).
+
+Featurization vocabulary: fit on the pretraining corpus itself (see
+fit_pretrain_vocab.py), NOT reused from HLSyn -- a from-HLSyn vocab was
+tried first and confirmed to collapse most of the pretraining corpus's
+opcode diversity to "unknown" (HLSyn's 82-category vocab vs. the
+pretraining corpus's actual ~4265; see notes/GUIDANCE.md 2026-12-04 and
+notes/STATUS.md for the full story). This changes conv_first's input
+width relative to HLSyn's native 158-dim features, which is why
+fine-tuning's --pretrained_encoder transplant needs --transplant_mode
+conv_layers_only by default now (see train.py) -- only conv_layers/jkn
+(fixed 512-dim hidden space, unaffected by vocab size) transplant for
+free; a full-stack transplant needs HLSyn's own features re-encoded
+through this same pretraining-corpus vocab (train.py's --encoders_from).
 
 Usage:
-  python pretrain_train.py --corpus_dir ../../../data/pretrain_corpus --epochs 20
+  python fit_pretrain_vocab.py --corpus_dir ../../../data/pretrain_corpus \
+    --out ../../../data/pretrain_corpus/pretrain_vocab_encoders.pkl
+  python pretrain_train.py --corpus_dir ../../../data/pretrain_corpus \
+    --encoders_path ../../../data/pretrain_corpus/pretrain_vocab_encoders.pkl --epochs 20
 """
 import argparse
 import functools
 import os
+import pickle
 import sys
 import time
 
@@ -18,16 +34,10 @@ import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from features import fit_encoders  # noqa: E402
-from graphs import kernel_names  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pretrain_dataset import ProgramlPretrainDataset  # noqa: E402
 from pretrain_model import PretrainModel, vicreg_loss  # noqa: E402
-
-DATA_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "data", "data")
-DESIGNS_DIR = os.path.join(DATA_ROOT, "designs", "v18")
-GRAPHS_DIR = os.path.join(DATA_ROOT, "graphs")
 
 
 def get_device():
@@ -39,6 +49,11 @@ def get_device():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus_dir", required=True)
+    ap.add_argument(
+        "--encoders_path", required=True,
+        help="pickled GraphEncoders from fit_pretrain_vocab.py, fit on the pretraining "
+        "corpus itself (not HLSyn's).",
+    )
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -56,9 +71,10 @@ def main():
     device = get_device()
     print(f"device: {device}")
 
-    hlsyn_kernels = kernel_names(DESIGNS_DIR)
-    encoders, _ = fit_encoders(GRAPHS_DIR, hlsyn_kernels)
-    print(f"HLSyn encoders fit over {len(hlsyn_kernels)} kernels: node_dim={encoders.node_dim} edge_dim={encoders.edge_dim}")
+    with open(args.encoders_path, "rb") as f:
+        encoders = pickle.load(f)
+    print(f"loaded pretraining-corpus-fit encoders from {args.encoders_path}: "
+          f"node_dim={encoders.node_dim} edge_dim={encoders.edge_dim}")
 
     full_dataset = ProgramlPretrainDataset(args.corpus_dir, encoders, seed=args.seed)
     n = len(full_dataset)
@@ -147,7 +163,12 @@ def main():
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     torch.save(
-        {"encoder_state": model.encoder.state_dict(), "node_dim": encoders.node_dim, "edge_dim": encoders.edge_dim},
+        {
+            "encoder_state": model.encoder.state_dict(),
+            "node_dim": encoders.node_dim,
+            "edge_dim": encoders.edge_dim,
+            "encoders_path": os.path.abspath(args.encoders_path),
+        },
         args.out,
     )
     print(f"saved pretrained encoder -> {args.out}")

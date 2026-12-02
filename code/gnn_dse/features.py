@@ -68,13 +68,14 @@ class GraphEncoders:
         return len(self.flow.categories_[0]) + len(self.position.categories_[0])
 
 
-def fit_encoders(graphs_dir, kernels):
-    """Fit one-hot encoders over the union of all graphs for `kernels`."""
+def fit_encoders_from_graphs(graphs):
+    """Fit one-hot encoders over the union of an arbitrary iterable of
+    networkx.DiGraph (same attribute convention as graphs.py). Pulled out
+    of `fit_encoders` below so it can be reused on a different corpus
+    (e.g. Phase 1.5's pretraining graphs) without re-deriving this logic --
+    see code/gnn_dse/pretrain/fit_pretrain_vocab.py."""
     ntypes, itypes, ftypes, btypes, flows, positions = [], [], [], [], [], []
-    graph_cache = {}
-    for kernel in kernels:
-        G, pragma_nodes = load_kernel_graph(graphs_dir, kernel)
-        graph_cache[kernel] = (G, pragma_nodes)
+    for G in graphs:
         for _, attrs in G.nodes(data=True):
             ntypes.append(attrs.get("type"))
             itypes.append(attrs.get("text"))
@@ -84,7 +85,7 @@ def fit_encoders(graphs_dir, kernels):
             flows.append(attrs.get("flow"))
             positions.append(attrs.get("position"))
 
-    encoders = GraphEncoders(
+    return GraphEncoders(
         ntype=_fit_ohe(ntypes),
         itype=_fit_ohe(itypes),
         ftype=_fit_ohe(ftypes),
@@ -92,6 +93,17 @@ def fit_encoders(graphs_dir, kernels):
         flow=_fit_ohe(flows),
         position=_fit_ohe(positions),
     )
+
+
+def fit_encoders(graphs_dir, kernels):
+    """Fit one-hot encoders over the union of all graphs for `kernels`."""
+    graph_cache = {}
+    graphs = []
+    for kernel in kernels:
+        G, pragma_nodes = load_kernel_graph(graphs_dir, kernel)
+        graph_cache[kernel] = (G, pragma_nodes)
+        graphs.append(G)
+    encoders = fit_encoders_from_graphs(graphs)
     return encoders, graph_cache
 
 

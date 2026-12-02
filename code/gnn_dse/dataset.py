@@ -173,13 +173,20 @@ class LazyDesignPointDataset(Dataset):
         return data
 
 
-def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED):
+def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED, encoders=None):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
-    'trans_test','ind_test'}, each a LazyDesignPointDataset."""
+    'trans_test','ind_test'}, each a LazyDesignPointDataset.
+
+    `encoders`, if given, overrides fitting a fresh vocabulary on this
+    dataset's own graphs -- used to re-featurize HLSyn through a
+    pretraining-corpus-fit vocabulary for a full-encoder-stack transplant
+    (see train.py's --encoders_from). Default (None) is Phase 1's
+    original, unchanged behavior: fit fresh on these graphs."""
     if kernels is None:
         kernels = kernel_names(designs_dir)
 
-    encoders, graph_cache = fit_encoders(graphs_dir, kernels)
+    fitted_encoders, graph_cache = fit_encoders(graphs_dir, kernels)
+    encoders = encoders or fitted_encoders
     graph_assets = build_graph_assets(graphs_dir, kernels, encoders, graph_cache)
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]
