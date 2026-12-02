@@ -107,34 +107,45 @@ def fit_encoders(graphs_dir, kernels):
     return encoders, graph_cache
 
 
-def _onehot(enc, value):
-    return enc.transform(np.array([[value]], dtype=object))[0]
-
-
 def base_node_features(G, encoders):
     """Static per-node [ntype|itype|ftype|btype] features, shared across all
     design points of a kernel; pragma-dependent slots are left as zero and
-    filled in per design point by `apply_pragma_values`."""
+    filled in per design point by `apply_pragma_values`.
+
+    Batch-transforms each field across all of a graph's nodes in one
+    `OneHotEncoder.transform` call per field, instead of one call per
+    node -- mathematically identical (same encoder, same values, just
+    batched), but calling `transform` once per node made this the
+    dominant cost once Phase 1.5's pretraining corpus needed a much
+    larger vocabulary than HLSyn's own (itype 82 -> 4265 categories):
+    profiled at 4.4s/graph before this change, parsing the same graph's
+    protobuf took 2.8ms. Verified identical output to the one-call-per-node
+    version on real graphs at both vocab sizes before trusting it, since
+    this is shared Phase 1 code."""
     node_ids = list(G.nodes())
     node_index = {n: i for i, n in enumerate(node_ids)}
     n = len(node_ids)
-    ntype_dim = len(encoders.ntype.categories_[0])
-    itype_dim = len(encoders.itype.categories_[0])
-    ftype_dim = len(encoders.ftype.categories_[0])
-    btype_dim = len(encoders.btype.categories_[0])
 
-    static = np.zeros((n, ntype_dim + itype_dim + ftype_dim + btype_dim), dtype=np.float32)
+    types = np.empty((n, 1), dtype=object)
+    texts = np.empty((n, 1), dtype=object)
+    functions = np.empty((n, 1), dtype=object)
+    blocks = np.empty((n, 1), dtype=object)
     for node_id, attrs in G.nodes(data=True):
         i = node_index[node_id]
-        row = np.concatenate(
-            [
-                _onehot(encoders.ntype, attrs.get("type")),
-                _onehot(encoders.itype, attrs.get("text")),
-                _onehot(encoders.ftype, attrs.get("function")),
-                _onehot(encoders.btype, attrs.get("block")),
-            ]
-        )
-        static[i] = row
+        types[i, 0] = attrs.get("type")
+        texts[i, 0] = attrs.get("text")
+        functions[i, 0] = attrs.get("function")
+        blocks[i, 0] = attrs.get("block")
+
+    static = np.concatenate(
+        [
+            encoders.ntype.transform(types),
+            encoders.itype.transform(texts),
+            encoders.ftype.transform(functions),
+            encoders.btype.transform(blocks),
+        ],
+        axis=1,
+    ).astype(np.float32)
     return node_ids, node_index, static
 
 
@@ -191,20 +202,22 @@ def build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoder
 
 
 def build_edge_index_attr(G, node_index, encoders):
-    srcs, dsts, attrs_rows = [], [], []
+    """Batch-transformed the same way base_node_features is -- see its
+    docstring for why and how this was verified."""
+    srcs, dsts, flows, positions = [], [], [], []
     for u, v, attrs in G.edges(data=True):
         srcs.append(node_index[u])
         dsts.append(node_index[v])
-        attrs_rows.append(
-            np.concatenate(
-                [
-                    _onehot(encoders.flow, attrs.get("flow")),
-                    _onehot(encoders.position, attrs.get("position")),
-                ]
-            )
-        )
+        flows.append(attrs.get("flow"))
+        positions.append(attrs.get("position"))
     edge_index = np.array([srcs, dsts], dtype=np.int64)
-    edge_attr = np.stack(attrs_rows).astype(np.float32) if attrs_rows else np.zeros(
-        (0, encoders.edge_dim), dtype=np.float32
-    )
+    if flows:
+        flow_arr = np.array(flows, dtype=object).reshape(-1, 1)
+        position_arr = np.array(positions, dtype=object).reshape(-1, 1)
+        edge_attr = np.concatenate(
+            [encoders.flow.transform(flow_arr), encoders.position.transform(position_arr)],
+            axis=1,
+        ).astype(np.float32)
+    else:
+        edge_attr = np.zeros((0, encoders.edge_dim), dtype=np.float32)
     return edge_index, edge_attr
