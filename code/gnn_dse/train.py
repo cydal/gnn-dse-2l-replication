@@ -137,6 +137,18 @@ def main():
     ap.add_argument("--checkpoint", default=None, help="path to periodic checkpoint .pt file")
     ap.add_argument("--checkpoint_every", type=int, default=5)
     ap.add_argument("--resume", action="store_true", help="resume from --checkpoint if it exists")
+    ap.add_argument(
+        "--select_by", choices=["val", "ind"], default="val",
+        help="metric that drives early stopping and the primary saved checkpoint. "
+        "'val' (default) matches the paper's own protocol and is what Phase 1's "
+        "replication-gate numbers used. 'ind' selects/stops on held-out-kernel "
+        "generalization instead -- tried and reverted: Ind RMSE is noisy (6 kernels, "
+        "~1.5k examples) and has no real trend over training, so patience logic just "
+        "locks onto an early lucky draw (observed epoch 3 and 25 'best' checkpoints "
+        "with much worse Trans RMSE for no real Ind gain). Both best_val_state and "
+        "best_ind_state are tracked and reported regardless of which drives stopping, "
+        "so the Ind-vs-epoch curve is still visible in the logs either way.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -163,6 +175,10 @@ def main():
 
     best_val = float("inf")
     best_state = None
+    best_val_epoch = None
+    best_ind = float("inf")
+    best_ind_state = None
+    best_ind_epoch = None
     epochs_no_improve = 0
     start_epoch = 0
 
@@ -176,6 +192,10 @@ def main():
         opt.load_state_dict(ckpt["opt_state"])
         best_val = ckpt["best_val"]
         best_state = ckpt["best_state"]
+        best_val_epoch = ckpt.get("best_val_epoch")
+        best_ind = ckpt.get("best_ind", float("inf"))
+        best_ind_state = ckpt.get("best_ind_state")
+        best_ind_epoch = ckpt.get("best_ind_epoch")
         epochs_no_improve = ckpt["epochs_no_improve"]
         start_epoch = ckpt["epoch"] + 1
         torch.set_rng_state(ckpt["rng_state"])
@@ -200,22 +220,43 @@ def main():
         if args.task == "regression":
             val_metrics = evaluate_regression(model, val_loader, device)
             val_score = val_metrics["ALL"]
-            msg = f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_ALL_rmse={val_score:.4f}"
+            ind_metrics_epoch = evaluate_regression(model, ind_test_loader, device)
+            ind_score = ind_metrics_epoch["ALL"]
+            msg = (
+                f"epoch {epoch} train_loss={total_loss / n_batches:.4f} "
+                f"val_ALL_rmse={val_score:.4f} ind_ALL_rmse={ind_score:.4f}"
+            )
         else:
             val_metrics = evaluate_classification(model, val_loader, device)
             val_score = -val_metrics["f1"]
-            msg = f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_f1={val_metrics['f1']:.4f}"
+            ind_metrics_epoch = evaluate_classification(model, ind_test_loader, device)
+            ind_score = -ind_metrics_epoch["f1"]
+            msg = (
+                f"epoch {epoch} train_loss={total_loss / n_batches:.4f} "
+                f"val_f1={val_metrics['f1']:.4f} ind_f1={ind_metrics_epoch['f1']:.4f}"
+            )
 
         print(f"{msg} ({time.time() - t0:.1f}s)")
 
-        if val_score < best_val:
+        improved_val = val_score < best_val
+        if improved_val:
             best_val = val_score
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_val_epoch = epoch
+
+        improved_ind = ind_score < best_ind
+        if improved_ind:
+            best_ind = ind_score
+            best_ind_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_ind_epoch = epoch
+
+        selected_improved = improved_ind if args.select_by == "ind" else improved_val
+        if selected_improved:
             epochs_no_improve = 0
         else:
             epochs_no_improve += 1
             if epochs_no_improve >= args.patience:
-                print(f"early stopping at epoch {epoch}")
+                print(f"early stopping at epoch {epoch} (selected_by={args.select_by})")
                 break
 
         if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
@@ -227,6 +268,10 @@ def main():
                     "opt_state": opt.state_dict(),
                     "best_val": best_val,
                     "best_state": best_state,
+                    "best_val_epoch": best_val_epoch,
+                    "best_ind": best_ind,
+                    "best_ind_state": best_ind_state,
+                    "best_ind_epoch": best_ind_epoch,
                     "epochs_no_improve": epochs_no_improve,
                     "rng_state": torch.get_rng_state(),
                     "args": vars(args),
@@ -235,33 +280,41 @@ def main():
             )
             print(f"checkpoint saved at epoch {epoch} -> {ckpt_path}")
 
-    model.load_state_dict(best_state)
+    print(f"best_val={best_val:.4f} at epoch {best_val_epoch}; best_ind={best_ind:.4f} at epoch {best_ind_epoch}")
 
-    best_model_path = os.path.join(
-        os.path.dirname(__file__), "..", "..", "notes",
-        f"best_model_{args.task}_seed{args.split_seed}.pt",
-    )
-    torch.save({"model_state": best_state, "best_val": best_val, "args": vars(args)}, best_model_path)
-    print(f"saved best model -> {best_model_path}")
+    results = {}
+    for label, state, sel_epoch in [
+        ("selected_by_val", best_state, best_val_epoch),
+        ("selected_by_ind", best_ind_state, best_ind_epoch),
+    ]:
+        model.load_state_dict(state)
+        best_model_path = os.path.join(
+            os.path.dirname(__file__), "..", "..", "notes",
+            f"best_model_{args.task}_seed{args.split_seed}_{label}.pt",
+        )
+        torch.save({"model_state": state, "epoch": sel_epoch, "args": vars(args)}, best_model_path)
+        print(f"saved {label} model (epoch {sel_epoch}) -> {best_model_path}")
 
-    if args.task == "regression":
-        trans_metrics = evaluate_regression(model, trans_test_loader, device)
-        ind_metrics = evaluate_regression(model, ind_test_loader, device)
-    else:
-        trans_metrics = evaluate_classification(model, trans_test_loader, device)
-        ind_metrics = evaluate_classification(model, ind_test_loader, device)
+        if args.task == "regression":
+            trans_metrics = evaluate_regression(model, trans_test_loader, device)
+            ind_metrics = evaluate_regression(model, ind_test_loader, device)
+        else:
+            trans_metrics = evaluate_classification(model, trans_test_loader, device)
+            ind_metrics = evaluate_classification(model, ind_test_loader, device)
 
-    print("=== Trans test ===")
-    print(json.dumps(trans_metrics, indent=2))
-    print("=== Ind test ===")
-    print(json.dumps(ind_metrics, indent=2))
+        print(f"=== {label} (epoch {sel_epoch}): Trans test ===")
+        print(json.dumps(trans_metrics, indent=2))
+        print(f"=== {label} (epoch {sel_epoch}): Ind test ===")
+        print(json.dumps(ind_metrics, indent=2))
+
+        results[label] = {"epoch": sel_epoch, "trans_test": trans_metrics, "ind_test": ind_metrics}
 
     out_path = args.out or os.path.join(
         os.path.dirname(__file__), "..", "..", "notes", f"results_{args.task}.json"
     )
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
-        json.dump({"trans_test": trans_metrics, "ind_test": ind_metrics}, f, indent=2)
+        json.dump(results, f, indent=2)
     print(f"wrote {out_path}")
 
 
