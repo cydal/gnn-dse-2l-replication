@@ -59,40 +59,43 @@ def to_loader(dataset, batch_size, shuffle):
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
 
-def regression_step(model, batch, device):
+def regression_step(model, batch, device, use_amp=False):
     batch = batch.to(device)
-    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
-    losses = {}
-    for i, t in enumerate(REGRESSION_TARGETS):
-        pred = out[t]
-        target = batch.y[:, i]
-        losses[t] = F.mse_loss(pred, target)
-    total = sum(losses.values())
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        losses = {}
+        for i, t in enumerate(REGRESSION_TARGETS):
+            pred = out[t]
+            target = batch.y[:, i]
+            losses[t] = F.mse_loss(pred, target)
+        total = sum(losses.values())
     return total, losses, out
 
 
-def classification_step(model, batch, device):
+def classification_step(model, batch, device, use_amp=False):
     batch = batch.to(device)
-    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
-    logits = out["valid"]
-    target = batch.y[:, 0]
-    loss = F.binary_cross_entropy_with_logits(logits, target)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        logits = out["valid"]
+        target = batch.y[:, 0]
+        loss = F.binary_cross_entropy_with_logits(logits, target)
     return loss, logits, target
 
 
 @torch.no_grad()
-def evaluate_regression(model, loader, device):
+def evaluate_regression(model, loader, device, use_amp=False):
     model.eval()
     sums = {t: 0.0 for t in REGRESSION_TARGETS}
     n = 0
     perf_sq_err_raw = 0.0
     for batch in loader:
         batch = batch.to(device)
-        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
         bsz = batch.y.size(0)
         n += bsz
         for i, t in enumerate(REGRESSION_TARGETS):
-            sums[t] += F.mse_loss(out[t], batch.y[:, i], reduction="sum").item()
+            sums[t] += F.mse_loss(out[t].float(), batch.y[:, i], reduction="sum").item()
         perf_pred_raw = speedup_log2_to_perf(out["perf"].float())
         perf_true_raw = batch.raw_perf.squeeze(-1).float()
         perf_sq_err_raw += ((perf_pred_raw - perf_true_raw) ** 2).sum().item()
@@ -103,13 +106,14 @@ def evaluate_regression(model, loader, device):
 
 
 @torch.no_grad()
-def evaluate_classification(model, loader, device):
+def evaluate_classification(model, loader, device, use_amp=False):
     model.eval()
     correct, n, tp, fp, fn = 0, 0, 0, 0, 0
     for batch in loader:
         batch = batch.to(device)
-        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
-        pred = (torch.sigmoid(out["valid"]) >= 0.5).float()
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        pred = (torch.sigmoid(out["valid"].float()) >= 0.5).float()
         target = batch.y[:, 0]
         correct += (pred == target).sum().item()
         tp += ((pred == 1) & (target == 1)).sum().item()
@@ -132,6 +136,12 @@ def main():
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--patience", type=int, default=30)
     ap.add_argument("--force_regen", action="store_true")
+    ap.add_argument(
+        "--no_amp", action="store_true",
+        help="disable automatic mixed precision (fp16 autocast + loss scaling). "
+        "On by default on CUDA for faster iteration -- T4 (this box's GPU) has no "
+        "bf16 tensor cores, so this uses fp16 + GradScaler, not bf16.",
+    )
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--split_seed", type=int, default=123, help="seed for the kernels_inductive train/val/trans_test split")
     ap.add_argument("--out", default=None)
@@ -183,7 +193,8 @@ def main():
 
     torch.manual_seed(args.seed)
     device = get_device()
-    print(f"device: {device}")
+    use_amp = not args.no_amp and device.type == "cuda"
+    print(f"device: {device}, amp: {use_amp}")
 
     external_encoders, encoders_tag = None, None
     if args.encoders_from:
@@ -227,6 +238,7 @@ def main():
         print(f"  missing keys: {missing}")
         print(f"  unexpected keys (expected: none): {unexpected}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
     val_loader = to_loader(splits["val"], args.batch_size, shuffle=False)
@@ -251,6 +263,8 @@ def main():
         ckpt = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(ckpt["model_state"])
         opt.load_state_dict(ckpt["opt_state"])
+        if "scaler_state" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state"])
         best_val = ckpt["best_val"]
         best_state = ckpt["best_state"]
         best_val_epoch = ckpt.get("best_val_epoch")
@@ -270,27 +284,28 @@ def main():
         for batch in train_loader:
             opt.zero_grad()
             if args.task == "regression":
-                loss, _, _ = regression_step(model, batch, device)
+                loss, _, _ = regression_step(model, batch, device, use_amp=use_amp)
             else:
-                loss, _, _ = classification_step(model, batch, device)
-            loss.backward()
-            opt.step()
+                loss, _, _ = classification_step(model, batch, device, use_amp=use_amp)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             total_loss += loss.item()
             n_batches += 1
 
         if args.task == "regression":
-            val_metrics = evaluate_regression(model, val_loader, device)
+            val_metrics = evaluate_regression(model, val_loader, device, use_amp=use_amp)
             val_score = val_metrics["ALL"]
-            ind_metrics_epoch = evaluate_regression(model, ind_test_loader, device)
+            ind_metrics_epoch = evaluate_regression(model, ind_test_loader, device, use_amp=use_amp)
             ind_score = ind_metrics_epoch["ALL"]
             msg = (
                 f"epoch {epoch} train_loss={total_loss / n_batches:.4f} "
                 f"val_ALL_rmse={val_score:.4f} ind_ALL_rmse={ind_score:.4f}"
             )
         else:
-            val_metrics = evaluate_classification(model, val_loader, device)
+            val_metrics = evaluate_classification(model, val_loader, device, use_amp=use_amp)
             val_score = -val_metrics["f1"]
-            ind_metrics_epoch = evaluate_classification(model, ind_test_loader, device)
+            ind_metrics_epoch = evaluate_classification(model, ind_test_loader, device, use_amp=use_amp)
             ind_score = -ind_metrics_epoch["f1"]
             msg = (
                 f"epoch {epoch} train_loss={total_loss / n_batches:.4f} "
@@ -327,6 +342,7 @@ def main():
                     "epoch": epoch,
                     "model_state": model.state_dict(),
                     "opt_state": opt.state_dict(),
+                    "scaler_state": scaler.state_dict(),
                     "best_val": best_val,
                     "best_state": best_state,
                     "best_val_epoch": best_val_epoch,
@@ -358,11 +374,11 @@ def main():
         print(f"saved {label} model (epoch {sel_epoch}) -> {best_model_path}")
 
         if args.task == "regression":
-            trans_metrics = evaluate_regression(model, trans_test_loader, device)
-            ind_metrics = evaluate_regression(model, ind_test_loader, device)
+            trans_metrics = evaluate_regression(model, trans_test_loader, device, use_amp=use_amp)
+            ind_metrics = evaluate_regression(model, ind_test_loader, device, use_amp=use_amp)
         else:
-            trans_metrics = evaluate_classification(model, trans_test_loader, device)
-            ind_metrics = evaluate_classification(model, ind_test_loader, device)
+            trans_metrics = evaluate_classification(model, trans_test_loader, device, use_amp=use_amp)
+            ind_metrics = evaluate_classification(model, ind_test_loader, device, use_amp=use_amp)
 
         print(f"=== {label} (epoch {sel_epoch}): Trans test ===")
         print(json.dumps(trans_metrics, indent=2))
