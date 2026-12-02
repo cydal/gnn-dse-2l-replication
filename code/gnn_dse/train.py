@@ -259,7 +259,7 @@ def main():
         best_ind_epoch = ckpt.get("best_ind_epoch")
         epochs_no_improve = ckpt["epochs_no_improve"]
         start_epoch = ckpt["epoch"] + 1
-        torch.set_rng_state(ckpt["rng_state"])
+        torch.set_rng_state(ckpt["rng_state"].cpu())
         print(f"resumed from {ckpt_path} at epoch {start_epoch} (best_val={best_val:.4f})")
 
     for epoch in range(start_epoch, args.epochs):
