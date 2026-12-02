@@ -138,6 +138,19 @@ def main():
     ap.add_argument("--checkpoint_every", type=int, default=5)
     ap.add_argument("--resume", action="store_true", help="resume from --checkpoint if it exists")
     ap.add_argument(
+        "--run_tag", default=None,
+        help="appended to the saved best-model filename (best_model_{task}_seed{split_seed}"
+        "[_{run_tag}]_{label}.pt) so runs that share task+split_seed (e.g. a baseline run "
+        "and a --pretrained_encoder comparison run) don't silently overwrite each other's "
+        "saved weights in notes/. Leave unset to reproduce the exact Phase 1 filenames.",
+    )
+    ap.add_argument(
+        "--pretrained_encoder", default=None,
+        help="path to a Phase 1.5 pretrain_train.py output (.pt with an 'encoder_state' "
+        "key) to warm-start the TransformerConv+JKN encoder layers from. Only the "
+        "encoder transplants; pooling/MLP heads still train from scratch.",
+    )
+    ap.add_argument(
         "--select_by", choices=["val", "ind"], default="val",
         help="metric that drives early stopping and the primary saved checkpoint. "
         "'val' (default) matches the paper's own protocol and is what Phase 1's "
@@ -166,6 +179,21 @@ def main():
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
     model = GNN_DSE_2L(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
+    if args.pretrained_encoder:
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+        from pretrain_model import transplant_encoder_weights
+
+        ckpt = torch.load(args.pretrained_encoder, map_location=device)
+        if ckpt.get("node_dim") != encoders.node_dim or ckpt.get("edge_dim") != encoders.edge_dim:
+            raise ValueError(
+                f"--pretrained_encoder was pretrained with node_dim={ckpt.get('node_dim')} "
+                f"edge_dim={ckpt.get('edge_dim')}, but this run's encoders have "
+                f"node_dim={encoders.node_dim} edge_dim={encoders.edge_dim} -- not transplantable."
+            )
+        missing, unexpected = transplant_encoder_weights(model, ckpt["encoder_state"])
+        print(f"loaded pretrained encoder from {args.pretrained_encoder}")
+        print(f"  missing keys (expected: pooling/MLP heads, not in pretrained encoder): {missing}")
+        print(f"  unexpected keys (expected: none): {unexpected}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
@@ -182,9 +210,10 @@ def main():
     epochs_no_improve = 0
     start_epoch = 0
 
+    ckpt_tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
     ckpt_path = args.checkpoint or os.path.join(
         os.path.dirname(__file__), "..", "..", "cache",
-        f"ckpt_{args.task}_seed{args.split_seed}.pt",
+        f"ckpt_{args.task}_seed{args.split_seed}{ckpt_tag_suffix}.pt",
     )
     if args.resume and os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
@@ -288,9 +317,10 @@ def main():
         ("selected_by_ind", best_ind_state, best_ind_epoch),
     ]:
         model.load_state_dict(state)
+        tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
         best_model_path = os.path.join(
             os.path.dirname(__file__), "..", "..", "notes",
-            f"best_model_{args.task}_seed{args.split_seed}_{label}.pt",
+            f"best_model_{args.task}_seed{args.split_seed}{tag_suffix}_{label}.pt",
         )
         torch.save({"model_state": state, "epoch": sel_epoch, "args": vars(args)}, best_model_path)
         print(f"saved {label} model (epoch {sel_epoch}) -> {best_model_path}")
