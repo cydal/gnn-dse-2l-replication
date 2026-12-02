@@ -65,11 +65,19 @@ def main():
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--checkpoint_every", type=int, default=1)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument(
+        "--no_amp", action="store_true",
+        help="disable automatic mixed precision (fp16 autocast + loss scaling); on by "
+        "default on CUDA. VICReg's variance/covariance math always runs in fp32 "
+        "regardless (see run_batch), only the encoder/predictor/edge_classifier "
+        "forward passes run in fp16.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     device = get_device()
-    print(f"device: {device}")
+    use_amp = not args.no_amp and device.type == "cuda"
+    print(f"device: {device}, amp: {use_amp}")
 
     with open(args.encoders_path, "rb") as f:
         encoders = pickle.load(f)
@@ -95,6 +103,7 @@ def main():
 
     model = PretrainModel(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     ckpt_path = args.checkpoint or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "cache", "pretrain_ckpt.pt",
@@ -104,20 +113,26 @@ def main():
         ckpt = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(ckpt["model_state"])
         opt.load_state_dict(ckpt["opt_state"])
+        if "scaler_state" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state"])
         start_epoch = ckpt["epoch"] + 1
         print(f"resumed from {ckpt_path} at epoch {start_epoch}")
 
     def run_batch(batch, train):
         batch = batch.to(device)
-        z_masked, z_full = model(batch.x, batch.edge_index, batch.edge_attr, batch.mask_indices)
-        pred = model.predictor(z_masked[batch.mask_indices])
-        total, components = vicreg_loss(z_masked, z_full, pred, batch.mask_indices)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            z_masked, z_full = model(batch.x, batch.edge_index, batch.edge_attr, batch.mask_indices)
+            pred = model.predictor(z_masked[batch.mask_indices])
+        # VICReg's variance/covariance terms divide by small numbers (std, N-1) --
+        # keep that math in fp32 even though the encoder forward pass ran in fp16.
+        total, components = vicreg_loss(z_masked.float(), z_full.float(), pred.float(), batch.mask_indices)
 
         aux_loss = torch.tensor(0.0, device=device)
         aux_acc = None
         if batch.pair_src.numel() > 0:
-            logits = model.edge_classifier(z_full, batch.pair_src, batch.pair_dst)
-            aux_loss = F.cross_entropy(logits, batch.pair_label)
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                logits = model.edge_classifier(z_full, batch.pair_src, batch.pair_dst)
+            aux_loss = F.cross_entropy(logits.float(), batch.pair_label)
             aux_acc = (logits.argmax(dim=-1) == batch.pair_label).float().mean().item()
         loss = total + args.aux_weight * aux_loss
         return loss, components, aux_loss.item(), aux_acc
@@ -130,8 +145,9 @@ def main():
         for batch in train_loader:
             opt.zero_grad()
             loss, components, aux_loss, aux_acc = run_batch(batch, train=True)
-            loss.backward()
-            opt.step()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             sums["loss"] += loss.item()
             for k, v in components.items():
                 sums[k] += v
@@ -158,7 +174,15 @@ def main():
 
         if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
             os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-            torch.save({"epoch": epoch, "model_state": model.state_dict(), "opt_state": opt.state_dict()}, ckpt_path)
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state": model.state_dict(),
+                    "opt_state": opt.state_dict(),
+                    "scaler_state": scaler.state_dict(),
+                },
+                ckpt_path,
+            )
             print(f"checkpoint saved -> {ckpt_path}")
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
