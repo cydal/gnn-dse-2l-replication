@@ -90,12 +90,18 @@ def compute_graph_assets(path, encoders):
     lc_edges = label_loop_carried_edges(G, loops)
     alias_pairs = find_memory_alias_pairs(G)
 
+    # x/edge_attr are one-hot (a handful of 1s per row out of node_dim/edge_dim
+    # columns) -- dense storage is fine at HLSyn's native widths (158/7) but
+    # became ~25KB/node once the vocab was refit on the full pretraining
+    # corpus (node_dim=6521: see notes/STATUS.md). Store sparse on disk
+    # (~500x smaller for this density) and densify on load in __getitem__;
+    # this is purely a cache-serialization format, not a modeling change.
     return {
         "G": G,
         "node_index": node_index,
-        "x": torch.from_numpy(x),
+        "x": torch.from_numpy(x).to_sparse(),
         "edge_index": torch.from_numpy(edge_index),
-        "edge_attr": torch.from_numpy(edge_attr),
+        "edge_attr": torch.from_numpy(edge_attr).to_sparse(),
         "loops": loops,
         "lc_edges": lc_edges,
         "alias_pairs": alias_pairs,
@@ -161,9 +167,9 @@ class ProgramlPretrainDataset(Dataset):
             pair_label = torch.zeros(0, dtype=torch.long)
 
         data = PretrainData(
-            x=assets["x"],
+            x=assets["x"].to_dense(),
             edge_index=assets["edge_index"],
-            edge_attr=assets["edge_attr"],
+            edge_attr=assets["edge_attr"].to_dense(),
             mask_indices=mask_indices,
             pair_src=pair_src,
             pair_dst=pair_dst,
