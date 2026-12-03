@@ -41,16 +41,21 @@ def get_device():
     return torch.device("cpu")
 
 
-def load_or_build_dataset(task, split_seed, force_regen=False, encoders=None, encoders_tag=None, with_pretrain_aux=False):
+def load_or_build_dataset(
+    task, split_seed, force_regen=False, encoders=None, encoders_tag=None,
+    with_pretrain_aux=False, structural_features=False,
+):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
     aux_suffix = "_pretrainaux" if with_pretrain_aux else ""
-    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}.pkl")
+    struct_suffix = "_structfeat" if structural_features else ""
+    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}.pkl")
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
     built_encoders, graph_assets, splits = build_dataset(
-        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders, with_pretrain_aux=with_pretrain_aux
+        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders,
+        with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
     )
     with open(cache_path, "wb") as f:
         pickle.dump((built_encoders, graph_assets, splits), f)
@@ -269,6 +274,14 @@ def main():
         help="weight for the auxiliary typed-edge-classification loss within the "
         "joint objective (only used when --joint_vicreg_weight > 0).",
     )
+    ap.add_argument(
+        "--structural_features", action="store_true",
+        help="item 4, notes/GUIDANCE.md 2026-12-06: append 3 explicit structural "
+        "scalars (loop-nesting depth, on-dependency-cycle flag, distance to loop "
+        "header) to every node's feature vector -- see structural_features.py. "
+        "No pretraining/transplant involved; testable directly on the from-scratch "
+        "baseline. Off by default, zero effect on existing runs.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -290,7 +303,9 @@ def main():
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
         encoders=external_encoders, encoders_tag=encoders_tag, with_pretrain_aux=joint_vicreg,
+        structural_features=args.structural_features,
     )
+    in_dim = encoders.node_dim + (3 if args.structural_features else 0)
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
         f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"
@@ -298,7 +313,7 @@ def main():
     print(f"node feature dim: {encoders.node_dim}, edge feature dim: {encoders.edge_dim}")
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
-    model = GNN_DSE_2L(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
+    model = GNN_DSE_2L(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
     if args.pretrained_encoder:
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
         from pretrain_model import transplant_encoder_weights
@@ -352,7 +367,7 @@ def main():
                 self.predictor = Predictor(hidden)
                 self.edge_classifier = EdgeClassifier(hidden)
 
-        joint_aux = JointAuxModules(encoders.node_dim).to(device)
+        joint_aux = JointAuxModules(in_dim).to(device)
         print(f"joint VICReg training enabled: weight={args.joint_vicreg_weight}, aux_weight={args.joint_aux_weight}")
 
     opt_params = list(model.parameters()) + (list(joint_aux.parameters()) if joint_aux else [])

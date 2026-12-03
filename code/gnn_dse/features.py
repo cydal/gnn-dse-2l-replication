@@ -107,10 +107,11 @@ def fit_encoders(graphs_dir, kernels):
     return encoders, graph_cache
 
 
-def base_node_features(G, encoders):
-    """Static per-node [ntype|itype|ftype|btype] features, shared across all
-    design points of a kernel; pragma-dependent slots are left as zero and
-    filled in per design point by `apply_pragma_values`.
+def base_node_features(G, encoders, structural_features=False):
+    """Static per-node [ntype|itype|ftype|btype|(structural)] features,
+    shared across all design points of a kernel; pragma-dependent slots
+    are left as zero and filled in per design point by
+    `apply_pragma_values`.
 
     Batch-transforms each field across all of a graph's nodes in one
     `OneHotEncoder.transform` call per field, instead of one call per
@@ -121,7 +122,15 @@ def base_node_features(G, encoders):
     profiled at 4.4s/graph before this change, parsing the same graph's
     protobuf took 2.8ms. Verified identical output to the one-call-per-node
     version on real graphs at both vocab sizes before trusting it, since
-    this is shared Phase 1 code."""
+    this is shared Phase 1 code.
+
+    `structural_features`, if True, appends 3 extra columns (see
+    structural_features.py) -- off by default, so every existing caller's
+    output width is completely unaffected. Appended at the *end* so
+    build_node_matrix's `static[:, ntype_dim:]` slice (which assumes
+    everything after ntype is itype/ftype/btype, inserting ptype in
+    between) still works unchanged -- these 3 columns just ride along
+    inside that same trailing slice."""
     node_ids = list(G.nodes())
     node_index = {n: i for i, n in enumerate(node_ids)}
     n = len(node_ids)
@@ -137,15 +146,18 @@ def base_node_features(G, encoders):
         functions[i, 0] = attrs.get("function")
         blocks[i, 0] = attrs.get("block")
 
-    static = np.concatenate(
-        [
-            encoders.ntype.transform(types),
-            encoders.itype.transform(texts),
-            encoders.ftype.transform(functions),
-            encoders.btype.transform(blocks),
-        ],
-        axis=1,
-    ).astype(np.float32)
+    blocks_to_concat = [
+        encoders.ntype.transform(types),
+        encoders.itype.transform(texts),
+        encoders.ftype.transform(functions),
+        encoders.btype.transform(blocks),
+    ]
+    if structural_features:
+        from structural_features import compute_structural_features
+
+        blocks_to_concat.append(compute_structural_features(G))
+
+    static = np.concatenate(blocks_to_concat, axis=1).astype(np.float32)
     return node_ids, node_index, static
 
 

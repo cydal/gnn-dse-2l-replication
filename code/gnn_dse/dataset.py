@@ -111,11 +111,11 @@ class DesignPointRecord:
     raw_perf: float = None
 
 
-def build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False):
+def build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False, structural_features=False):
     assets = {}
     for kernel in kernels:
         G, pragma_nodes = graph_cache[kernel]
-        node_ids, node_index, static = base_node_features(G, encoders)
+        node_ids, node_index, static = base_node_features(G, encoders, structural_features=structural_features)
         edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
         extra = {}
         if with_pretrain_aux:
@@ -225,7 +225,7 @@ class LazyDesignPointDataset(Dataset):
 
 def build_dataset(
     designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
-    encoders=None, with_pretrain_aux=False,
+    encoders=None, with_pretrain_aux=False, structural_features=False,
 ):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
@@ -239,13 +239,23 @@ def build_dataset(
     `with_pretrain_aux`, if True, additionally attaches mask-region/typed-
     edge-pair fields to every returned Data object (see train.py's
     --joint_vicreg_weight, item 3 in notes/GUIDANCE.md 2026-12-05) -- off
-    by default, so existing callers are completely unaffected."""
+    by default, so existing callers are completely unaffected.
+
+    `structural_features`, if True, appends 3 explicit structural scalars
+    to every node's feature vector (see structural_features.py, item 4 in
+    notes/GUIDANCE.md 2026-12-06) -- also off by default; the caller is
+    responsible for sizing the model's `in_dim` as
+    `encoders.node_dim + 3` when this is on, since `encoders.node_dim`
+    itself only ever reflects the one-hot category counts."""
     if kernels is None:
         kernels = kernel_names(designs_dir)
 
     fitted_encoders, graph_cache = fit_encoders(graphs_dir, kernels)
     encoders = encoders or fitted_encoders
-    graph_assets = build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=with_pretrain_aux)
+    graph_assets = build_graph_assets(
+        graphs_dir, kernels, encoders, graph_cache,
+        with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
+    )
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]
     test_kernels = [k for k in kernels if k in IND_TEST_KERNELS]
