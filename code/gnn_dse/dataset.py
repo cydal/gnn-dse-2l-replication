@@ -34,6 +34,7 @@ to a few tens of MB regardless of dataset size.
 import json
 import os
 import random
+import sys
 from dataclasses import dataclass
 
 import numpy as np
@@ -91,6 +92,14 @@ class GraphAssets:
     pragma_nodes: list  # [(node_id, varname), ...]
     edge_index: torch.Tensor
     edge_attr: torch.Tensor
+    # Only populated when with_pretrain_aux=True (item 3, joint VICReg+regression
+    # training -- see train.py's --joint_vicreg_weight): the raw networkx graph
+    # plus structural analysis needed for mask-region/edge-pair sampling, reusing
+    # pretrain/'s existing functions rather than duplicating them.
+    G: object = None
+    loops: list = None
+    lc_edges: object = None
+    alias_pairs: object = None
 
 
 @dataclass
@@ -102,12 +111,23 @@ class DesignPointRecord:
     raw_perf: float = None
 
 
-def build_graph_assets(graphs_dir, kernels, encoders, graph_cache):
+def build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False):
     assets = {}
     for kernel in kernels:
         G, pragma_nodes = graph_cache[kernel]
         node_ids, node_index, static = base_node_features(G, encoders)
         edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
+        extra = {}
+        if with_pretrain_aux:
+            sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+            from programl_graph import find_natural_loops, label_loop_carried_edges, find_memory_alias_pairs
+
+            loops = find_natural_loops(G)
+            extra = dict(
+                G=G, loops=loops,
+                lc_edges=label_loop_carried_edges(G, loops),
+                alias_pairs=find_memory_alias_pairs(G),
+            )
         assets[kernel] = GraphAssets(
             kernel=kernel,
             node_ids=node_ids,
@@ -116,6 +136,7 @@ def build_graph_assets(graphs_dir, kernels, encoders, graph_cache):
             pragma_nodes=pragma_nodes,
             edge_index=torch.from_numpy(edge_index),
             edge_attr=torch.from_numpy(edge_attr),
+            **extra,
         )
     return assets
 
@@ -147,10 +168,12 @@ class LazyDesignPointDataset(Dataset):
     """torch Dataset of DesignPointRecord that materializes a PyG Data object
     on access, sharing each kernel's static node/edge tensors."""
 
-    def __init__(self, records, graph_assets, encoders):
+    def __init__(self, records, graph_assets, encoders, with_pretrain_aux=False, seed=0):
         self.records = records
         self.graph_assets = graph_assets
         self.encoders = encoders
+        self.with_pretrain_aux = with_pretrain_aux
+        self.rng = random.Random(seed) if with_pretrain_aux else None
 
     def __len__(self):
         return len(self.records)
@@ -162,18 +185,48 @@ class LazyDesignPointDataset(Dataset):
             assets.node_ids, assets.node_index, assets.static, assets.pragma_nodes,
             rec.point, self.encoders,
         )
-        data = Data(
-            x=torch.from_numpy(x),
-            edge_index=assets.edge_index,
-            edge_attr=assets.edge_attr,
-        )
+        if self.with_pretrain_aux:
+            sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+            from mask_and_pairs import choose_mask_region, sample_edge_pairs
+            from pretrain_dataset import PretrainData
+
+            region = choose_mask_region(assets.G, assets.loops, self.rng)
+            mask_indices = torch.tensor([assets.node_index[n] for n in region], dtype=torch.long)
+            pairs = sample_edge_pairs(assets.G, assets.loops, assets.lc_edges, assets.alias_pairs, self.rng)
+            if pairs:
+                pair_src = torch.tensor([assets.node_index[a] for a, b, l in pairs], dtype=torch.long)
+                pair_dst = torch.tensor([assets.node_index[b] for a, b, l in pairs], dtype=torch.long)
+                pair_label = torch.tensor([l for a, b, l in pairs], dtype=torch.long)
+            else:
+                pair_src = torch.zeros(0, dtype=torch.long)
+                pair_dst = torch.zeros(0, dtype=torch.long)
+                pair_label = torch.zeros(0, dtype=torch.long)
+            data = PretrainData(
+                x=torch.from_numpy(x),
+                edge_index=assets.edge_index,
+                edge_attr=assets.edge_attr,
+                mask_indices=mask_indices,
+                pair_src=pair_src,
+                pair_dst=pair_dst,
+                pair_label=pair_label,
+            )
+            data.num_nodes = x.shape[0]
+        else:
+            data = Data(
+                x=torch.from_numpy(x),
+                edge_index=assets.edge_index,
+                edge_attr=assets.edge_attr,
+            )
         data.y = rec.y
         if rec.raw_perf is not None:
             data.raw_perf = torch.tensor([rec.raw_perf], dtype=torch.float32)
         return data
 
 
-def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED, encoders=None):
+def build_dataset(
+    designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
+    encoders=None, with_pretrain_aux=False,
+):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
 
@@ -181,13 +234,18 @@ def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, spli
     dataset's own graphs -- used to re-featurize HLSyn through a
     pretraining-corpus-fit vocabulary for a full-encoder-stack transplant
     (see train.py's --encoders_from). Default (None) is Phase 1's
-    original, unchanged behavior: fit fresh on these graphs."""
+    original, unchanged behavior: fit fresh on these graphs.
+
+    `with_pretrain_aux`, if True, additionally attaches mask-region/typed-
+    edge-pair fields to every returned Data object (see train.py's
+    --joint_vicreg_weight, item 3 in notes/GUIDANCE.md 2026-12-05) -- off
+    by default, so existing callers are completely unaffected."""
     if kernels is None:
         kernels = kernel_names(designs_dir)
 
     fitted_encoders, graph_cache = fit_encoders(graphs_dir, kernels)
     encoders = encoders or fitted_encoders
-    graph_assets = build_graph_assets(graphs_dir, kernels, encoders, graph_cache)
+    graph_assets = build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=with_pretrain_aux)
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]
     test_kernels = [k for k in kernels if k in IND_TEST_KERNELS]
@@ -214,9 +272,9 @@ def build_dataset(designs_dir, graphs_dir, task="regression", kernels=None, spli
         ind_test_rec.extend(records)
 
     splits = {
-        "train": LazyDesignPointDataset(train_rec, graph_assets, encoders),
-        "val": LazyDesignPointDataset(val_rec, graph_assets, encoders),
-        "trans_test": LazyDesignPointDataset(trans_test_rec, graph_assets, encoders),
-        "ind_test": LazyDesignPointDataset(ind_test_rec, graph_assets, encoders),
+        "train": LazyDesignPointDataset(train_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
+        "val": LazyDesignPointDataset(val_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
+        "trans_test": LazyDesignPointDataset(trans_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
+        "ind_test": LazyDesignPointDataset(ind_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
     }
     return encoders, graph_assets, splits

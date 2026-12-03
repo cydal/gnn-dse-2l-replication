@@ -17,12 +17,13 @@ import time
 print = functools.partial(print, flush=True)
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
 
 sys.path.insert(0, os.path.dirname(__file__))
 from dataset import REGRESSION_TARGETS, build_dataset, speedup_log2_to_perf
-from model import GNN_DSE_2L
+from model import GNN_DSE_2L, HIDDEN
 
 DATA_ROOT = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "data"
@@ -40,15 +41,16 @@ def get_device():
     return torch.device("cpu")
 
 
-def load_or_build_dataset(task, split_seed, force_regen=False, encoders=None, encoders_tag=None):
+def load_or_build_dataset(task, split_seed, force_regen=False, encoders=None, encoders_tag=None, with_pretrain_aux=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
-    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}.pkl")
+    aux_suffix = "_pretrainaux" if with_pretrain_aux else ""
+    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}.pkl")
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
     built_encoders, graph_assets, splits = build_dataset(
-        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders
+        DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders, with_pretrain_aux=with_pretrain_aux
     )
     with open(cache_path, "wb") as f:
         pickle.dump((built_encoders, graph_assets, splits), f)
@@ -70,6 +72,54 @@ def regression_step(model, batch, device, use_amp=False):
             losses[t] = F.mse_loss(pred, target)
         total = sum(losses.values())
     return total, losses, out
+
+
+def joint_regression_step(model, joint_aux, batch, device, use_amp=False, vicreg_weight=1.0, aux_weight=1.0):
+    """Item 3 (notes/GUIDANCE.md 2026-12-05): regression loss (identical to
+    regression_step) plus a VICReg self-supervised term computed on the
+    SAME batch, no separate pretraining phase/corpus. Reimplements
+    GNN_DSE_2L's encoder forward inline (conv_first/conv_layers/jkn)
+    rather than modifying model.py, so this stays strictly additive --
+    model.forward() and every other call site are untouched. The
+    regression prediction uses the unmasked pass's pooled embedding (`g`),
+    identical to what model.forward() would have produced."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+    from pretrain_model import vicreg_loss
+
+    batch = batch.to(device)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        h_full = F.elu(model.conv_first(batch.x, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs = [h_full]
+        for conv in model.conv_layers:
+            h_full = F.elu(conv(h_full, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs.append(h_full)
+        h_full = model.jkn(layer_outs)
+        g = model.glob(h_full, batch.batch)
+        out = {t: model.mlps[t](g).squeeze(-1) for t in model.targets}
+
+        losses = {t: F.mse_loss(out[t], batch.y[:, i]) for i, t in enumerate(REGRESSION_TARGETS)}
+        regression_loss = sum(losses.values())
+
+        x_masked = batch.x.clone()
+        x_masked[batch.mask_indices] = joint_aux.mask_token.to(batch.x.dtype)
+        h_masked = F.elu(model.conv_first(x_masked, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs_m = [h_masked]
+        for conv in model.conv_layers:
+            h_masked = F.elu(conv(h_masked, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs_m.append(h_masked)
+        h_masked = model.jkn(layer_outs_m)
+        pred = joint_aux.predictor(h_masked[batch.mask_indices])
+
+    vicreg_total, components = vicreg_loss(h_masked.float(), h_full.float(), pred.float(), batch.mask_indices)
+
+    aux_loss = torch.tensor(0.0, device=device)
+    if batch.pair_src.numel() > 0:
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            logits = joint_aux.edge_classifier(h_full, batch.pair_src, batch.pair_dst)
+        aux_loss = F.cross_entropy(logits.float(), batch.pair_label)
+
+    total = regression_loss + vicreg_weight * vicreg_total + aux_weight * aux_loss
+    return total, losses, out, {"vicreg": vicreg_total.item(), "aux": aux_loss.item(), **components}
 
 
 def classification_step(model, batch, device, use_amp=False):
@@ -189,6 +239,23 @@ def main():
         "best_ind_state are tracked and reported regardless of which drives stopping, "
         "so the Ind-vs-epoch curve is still visible in the logs either way.",
     )
+    ap.add_argument(
+        "--joint_vicreg_weight", type=float, default=0.0,
+        help="item 3, notes/GUIDANCE.md 2026-12-05: train the VICReg self-supervised "
+        "loss jointly with the regression loss, directly on HLSyn's own labeled data "
+        "(no separate pretraining phase/corpus). 0.0 (default) disables this entirely, "
+        "reproducing the exact Phase 1 training loop. Weight for the VICReg term "
+        "(invariance+variance+covariance, which already has 25:25:1 internal "
+        "weighting -- see pretrain_model.vicreg_loss -- so its raw magnitude is "
+        "~20-45, vs. the primary regression loss's ~5-7; pass a small value like "
+        "0.1-0.2 here, not 1.0, to keep it from dominating as intended) added to "
+        "the primary regression loss; only supported for --task regression.",
+    )
+    ap.add_argument(
+        "--joint_aux_weight", type=float, default=1.0,
+        help="weight for the auxiliary typed-edge-classification loss within the "
+        "joint objective (only used when --joint_vicreg_weight > 0).",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -203,9 +270,13 @@ def main():
         encoders_tag = "extvocab"
         print(f"featurizing HLSyn through external encoders from {args.encoders_from}")
 
+    joint_vicreg = args.joint_vicreg_weight > 0
+    if joint_vicreg and args.task != "regression":
+        raise ValueError("--joint_vicreg_weight > 0 is only supported for --task regression")
+
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
-        encoders=external_encoders, encoders_tag=encoders_tag,
+        encoders=external_encoders, encoders_tag=encoders_tag, with_pretrain_aux=joint_vicreg,
     )
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
@@ -237,7 +308,29 @@ def main():
         print(f"loaded pretrained encoder from {args.pretrained_encoder} (mode={args.transplant_mode})")
         print(f"  missing keys: {missing}")
         print(f"  unexpected keys (expected: none): {unexpected}")
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    joint_aux = None
+    if joint_vicreg:
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+        from pretrain_model import Predictor, EdgeClassifier
+
+        class JointAuxModules(nn.Module):
+            """mask_token/predictor/edge_classifier for item 3's joint VICReg
+            training -- same architecture pretrain_model.PretrainModel uses,
+            just living alongside GNN_DSE_2L instead of a separate model so
+            both train end-to-end on the one regression+VICReg objective."""
+
+            def __init__(self, in_dim, hidden=HIDDEN):
+                super().__init__()
+                self.mask_token = nn.Parameter(torch.zeros(in_dim))
+                nn.init.normal_(self.mask_token, std=0.02)
+                self.predictor = Predictor(hidden)
+                self.edge_classifier = EdgeClassifier(hidden)
+
+        joint_aux = JointAuxModules(encoders.node_dim).to(device)
+        print(f"joint VICReg training enabled: weight={args.joint_vicreg_weight}, aux_weight={args.joint_aux_weight}")
+
+    opt_params = list(model.parameters()) + (list(joint_aux.parameters()) if joint_aux else [])
+    opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
@@ -265,6 +358,8 @@ def main():
         opt.load_state_dict(ckpt["opt_state"])
         if "scaler_state" in ckpt:
             scaler.load_state_dict(ckpt["scaler_state"])
+        if joint_aux is not None and "joint_aux_state" in ckpt:
+            joint_aux.load_state_dict(ckpt["joint_aux_state"])
         best_val = ckpt["best_val"]
         best_state = ckpt["best_state"]
         best_val_epoch = ckpt.get("best_val_epoch")
@@ -283,7 +378,12 @@ def main():
         n_batches = 0
         for batch in train_loader:
             opt.zero_grad()
-            if args.task == "regression":
+            if joint_vicreg:
+                loss, _, _, _ = joint_regression_step(
+                    model, joint_aux, batch, device, use_amp=use_amp,
+                    vicreg_weight=args.joint_vicreg_weight, aux_weight=args.joint_aux_weight,
+                )
+            elif args.task == "regression":
                 loss, _, _ = regression_step(model, batch, device, use_amp=use_amp)
             else:
                 loss, _, _ = classification_step(model, batch, device, use_amp=use_amp)
@@ -343,6 +443,7 @@ def main():
                     "model_state": model.state_dict(),
                     "opt_state": opt.state_dict(),
                     "scaler_state": scaler.state_dict(),
+                    "joint_aux_state": joint_aux.state_dict() if joint_aux is not None else None,
                     "best_val": best_val,
                     "best_state": best_state,
                     "best_val_epoch": best_val_epoch,
