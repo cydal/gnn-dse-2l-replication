@@ -74,17 +74,32 @@ def choose_mask_region(G, loops, rng):
 
 
 def sample_edge_pairs(G, loops, lc_edges, alias_pairs, rng, n_random_pairs=48, max_rare_per_category=24):
-    """Returns list of (a, b, label_idx)."""
+    """Returns list of (a, b, label_idx).
+
+    Stratified sampling for ALL five categories, not just the two rare
+    ones: an earlier version only explicitly oversampled
+    loop-carried-dependency/memory-alias and left plain control/data
+    edges to show up by chance within the random draws below. Since real
+    edges are sparse relative to all possible node pairs, that starved
+    control/data of training signal in practice -- confirmed via
+    eval_pretrain_quality.py: both pretraining runs learned the two
+    oversampled rare classes at ~99% recall but control/data at only
+    13-47% recall, worse than a coin flip for data. Fixed by sampling
+    control/data edges directly from the real edge set too, same
+    mechanism as the rare classes, instead of only hoping the random
+    draws happen to hit them."""
     nodes = list(G.nodes())
-    real_edges = {}
+    control_edges, data_edges = [], []
     for a, b, d in G.edges(data=True):
         flow = d.get("flow")
         if flow == 0:
-            real_edges[(a, b)] = CATEGORY_INDEX["control"]
+            control_edges.append((a, b))
         elif flow == 1:
-            real_edges[(a, b)] = CATEGORY_INDEX["data"]
+            data_edges.append((a, b))
         # CALL/TYPE-flow edges are left unlabeled here -- the auxiliary task
         # only covers the five categories the brief names.
+    real_edges = {(a, b): CATEGORY_INDEX["control"] for a, b in control_edges}
+    real_edges.update({(a, b): CATEGORY_INDEX["data"] for a, b in data_edges})
 
     pairs = []
 
@@ -98,6 +113,14 @@ def sample_edge_pairs(G, loops, lc_edges, alias_pairs, rng, n_random_pairs=48, m
     for pair in alias_list[:max_rare_per_category]:
         a, b = tuple(pair)
         pairs.append((a, b, CATEGORY_INDEX["memory-alias"]))
+
+    rng.shuffle(control_edges)
+    for a, b in control_edges[:max_rare_per_category]:
+        pairs.append((a, b, CATEGORY_INDEX["control"]))
+
+    rng.shuffle(data_edges)
+    for a, b in data_edges[:max_rare_per_category]:
+        pairs.append((a, b, CATEGORY_INDEX["data"]))
 
     for _ in range(n_random_pairs):
         a, b = rng.choice(nodes), rng.choice(nodes)
