@@ -127,6 +127,54 @@ def joint_regression_step(model, joint_aux, batch, device, use_amp=False, vicreg
     return total, losses, out, {"vicreg": vicreg_total.item(), "aux": aux_loss.item(), **components}
 
 
+def joint_sigreg_step(model, joint_aux, batch, device, use_amp=False, sigreg_weight=1.0, aux_weight=1.0, sigreg_directions=8):
+    """Item 3, notes/GUIDANCE.md 2026-12-06 (second confound isolation):
+    identical harness to joint_regression_step, swapping vicreg_loss for
+    pretrain_model.sigreg_total_loss (same invariance term, SIGReg's
+    sketched characteristic-function normality test in place of
+    variance+covariance) -- see sigreg_total_loss's docstring."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+    from pretrain_model import sigreg_total_loss
+
+    batch = batch.to(device)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        h_full = F.elu(model.conv_first(batch.x, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs = [h_full]
+        for conv in model.conv_layers:
+            h_full = F.elu(conv(h_full, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs.append(h_full)
+        h_full = model.jkn(layer_outs)
+        g = model.glob(h_full, batch.batch)
+        out = {t: model.mlps[t](g).squeeze(-1) for t in model.targets}
+
+        losses = {t: F.mse_loss(out[t], batch.y[:, i]) for i, t in enumerate(REGRESSION_TARGETS)}
+        regression_loss = sum(losses.values())
+
+        x_masked = batch.x.clone()
+        x_masked[batch.mask_indices] = joint_aux.mask_token.to(batch.x.dtype)
+        h_masked = F.elu(model.conv_first(x_masked, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs_m = [h_masked]
+        for conv in model.conv_layers:
+            h_masked = F.elu(conv(h_masked, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs_m.append(h_masked)
+        h_masked = model.jkn(layer_outs_m)
+        pred = joint_aux.predictor(h_masked[batch.mask_indices])
+
+    sigreg_total, components = sigreg_total_loss(
+        h_masked.float(), h_full.float(), pred.float(), batch.mask_indices,
+        sigreg_weight=25.0, num_directions=sigreg_directions,
+    )
+
+    aux_loss = torch.tensor(0.0, device=device)
+    if batch.pair_src.numel() > 0:
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            logits = joint_aux.edge_classifier(h_full, batch.pair_src, batch.pair_dst)
+        aux_loss = F.cross_entropy(logits.float(), batch.pair_label)
+
+    total = regression_loss + sigreg_weight * sigreg_total + aux_weight * aux_loss
+    return total, losses, out, {"sigreg": sigreg_total.item(), "aux": aux_loss.item(), **components}
+
+
 def joint_ema_step(model, ema_encoder, joint_aux, batch, device, use_amp=False, ema_weight=1.0, aux_weight=1.0):
     """Item 2, notes/GUIDANCE.md 2026-12-06 (confound isolation): same
     joint-training harness as joint_regression_step (regression loss plus
@@ -347,6 +395,20 @@ def main():
         "applied after every optimizer step.",
     )
     ap.add_argument(
+        "--joint_sigreg_weight", type=float, default=0.0,
+        help="item 3, notes/GUIDANCE.md 2026-12-06 (second confound isolation, lowest "
+        "priority of the four items): same joint harness as --joint_vicreg_weight, but "
+        "swaps VICReg's variance+covariance regularizer for SIGReg's sketched "
+        "characteristic-function normality test (see pretrain_model.sigreg_total_loss). "
+        "0.0 (default) disables this entirely. Mutually exclusive with "
+        "--joint_vicreg_weight/--joint_ema_weight. Only supported for --task regression.",
+    )
+    ap.add_argument(
+        "--sigreg_directions", type=int, default=8,
+        help="number of random hyperspherical directions to sketch the "
+        "characteristic-function test over (only used when --joint_sigreg_weight > 0).",
+    )
+    ap.add_argument(
         "--structural_features", action="store_true",
         help="item 4, notes/GUIDANCE.md 2026-12-06: append 3 explicit structural "
         "scalars (loop-nesting depth, on-dependency-cycle flag, distance to loop "
@@ -370,14 +432,19 @@ def main():
 
     joint_vicreg = args.joint_vicreg_weight > 0
     joint_ema = args.joint_ema_weight > 0
-    if joint_vicreg and joint_ema:
-        raise ValueError("--joint_vicreg_weight and --joint_ema_weight are mutually exclusive")
-    if (joint_vicreg or joint_ema) and args.task != "regression":
-        raise ValueError("--joint_vicreg_weight/--joint_ema_weight > 0 is only supported for --task regression")
+    joint_sigreg = args.joint_sigreg_weight > 0
+    if sum([joint_vicreg, joint_ema, joint_sigreg]) > 1:
+        raise ValueError("--joint_vicreg_weight/--joint_ema_weight/--joint_sigreg_weight are mutually exclusive")
+    if (joint_vicreg or joint_ema or joint_sigreg) and args.task != "regression":
+        raise ValueError(
+            "--joint_vicreg_weight/--joint_ema_weight/--joint_sigreg_weight > 0 is only "
+            "supported for --task regression"
+        )
 
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
-        encoders=external_encoders, encoders_tag=encoders_tag, with_pretrain_aux=joint_vicreg or joint_ema,
+        encoders=external_encoders, encoders_tag=encoders_tag,
+        with_pretrain_aux=joint_vicreg or joint_ema or joint_sigreg,
         structural_features=args.structural_features,
     )
     in_dim = encoders.node_dim + (3 if args.structural_features else 0)
@@ -426,7 +493,7 @@ def main():
         print(f"  unexpected keys (expected: none): {unexpected}")
     joint_aux = None
     ema_encoder = None
-    if joint_vicreg or joint_ema:
+    if joint_vicreg or joint_ema or joint_sigreg:
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
         from pretrain_model import Predictor, EdgeClassifier
 
@@ -447,7 +514,7 @@ def main():
         joint_aux = JointAuxModules(in_dim).to(device)
         if joint_vicreg:
             print(f"joint VICReg training enabled: weight={args.joint_vicreg_weight}, aux_weight={args.joint_aux_weight}")
-        else:
+        elif joint_ema:
             from pretrain_model import Encoder
 
             ema_encoder = Encoder(in_dim, encoders.edge_dim).to(device)
@@ -460,6 +527,11 @@ def main():
             print(
                 f"joint EMA/BYOL training enabled: weight={args.joint_ema_weight}, "
                 f"aux_weight={args.joint_aux_weight}, momentum={args.ema_momentum}"
+            )
+        else:
+            print(
+                f"joint SIGReg training enabled: weight={args.joint_sigreg_weight}, "
+                f"aux_weight={args.joint_aux_weight}, directions={args.sigreg_directions}"
             )
 
     opt_params = list(model.parameters()) + (list(joint_aux.parameters()) if joint_aux else [])
@@ -522,6 +594,12 @@ def main():
                 loss, _, _, _ = joint_ema_step(
                     model, ema_encoder, joint_aux, batch, device, use_amp=use_amp,
                     ema_weight=args.joint_ema_weight, aux_weight=args.joint_aux_weight,
+                )
+            elif joint_sigreg:
+                loss, _, _, _ = joint_sigreg_step(
+                    model, joint_aux, batch, device, use_amp=use_amp,
+                    sigreg_weight=args.joint_sigreg_weight, aux_weight=args.joint_aux_weight,
+                    sigreg_directions=args.sigreg_directions,
                 )
             elif args.task == "regression":
                 loss, _, _ = regression_step(model, batch, device, use_amp=use_amp)
