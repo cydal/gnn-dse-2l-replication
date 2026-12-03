@@ -55,10 +55,15 @@ def find_db_files(harp_root, family, db_version, kernel):
     )
 
 
-def load_kernel_points(db_paths):
-    """Returns {key_str: {"point":..., "perf":..., "res_util":..., "valid":...}}."""
+def load_kernel_points(db_paths, key_prefixes=None):
+    """Returns {key_str: {"point":..., "perf":..., "res_util":..., "valid":...}}.
+    `key_prefixes`, if given, must be the same length as db_paths -- prefixes
+    each path's keys so merging multiple toolchain versions' point dicts
+    (e.g. v20 + v21) for the same kernel can't collide on key string, even
+    though the two versions sample largely-overlapping pragma configs."""
     merged = {}
-    for path in db_paths:
+    for i, path in enumerate(db_paths):
+        key_prefix = key_prefixes[i] if key_prefixes else ""
         with open(path, "rb") as f:
             outer = pickle.load(f)
         skipped = 0
@@ -85,51 +90,61 @@ def load_kernel_points(db_paths):
                 skipped += 1  # not a design-point result (e.g. stray metadata entry)
                 continue
             key_str = key.decode("utf-8", "replace") if isinstance(key, bytes) else str(key)
-            merged[key_str] = {"point": point, "perf": perf, "res_util": res_util, "valid": valid}
+            merged[key_prefix + key_str] = {"point": point, "perf": perf, "res_util": res_util, "valid": valid}
         if skipped:
             print(f"    ({skipped} non-result entries skipped in {os.path.basename(path)})")
     return merged
 
 
-def discover_kernels(harp_root, db_version):
+def discover_kernels(harp_root, db_versions):
     """Returns {kernel_name: family}, excluding HLSyn's Ind-test kernels entirely."""
     kernels = {}
     for family in FAMILIES:
-        db_dir = os.path.join(harp_root, family, "databases", db_version)
-        if not os.path.isdir(db_dir):
-            continue
-        for f in os.listdir(db_dir):
-            if not f.endswith(".db"):
+        for db_version in db_versions:
+            db_dir = os.path.join(harp_root, family, "databases", db_version)
+            if not os.path.isdir(db_dir):
                 continue
-            kernel = f.split("_result")[0]
-            if kernel in IND_TEST_KERNELS:
-                continue  # never touch these, not even to list them
-            kernels[kernel] = family
+            for f in os.listdir(db_dir):
+                if not f.endswith(".db"):
+                    continue
+                kernel = f.split("_result")[0]
+                if kernel in IND_TEST_KERNELS:
+                    continue  # never touch these, not even to list them
+                kernels[kernel] = family
     return kernels
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--harp_root", required=True)
-    ap.add_argument("--db_version", default="v18")
+    ap.add_argument(
+        "--db_versions", default="v18",
+        help="comma-separated list, e.g. 'v20,v21' -- merges multiple toolchain "
+        "versions' design points per kernel (same underlying graph either way).",
+    )
     ap.add_argument("--out_designs_dir", required=True)
     ap.add_argument("--out_graphs_dir", required=True)
     args = ap.parse_args()
+    db_versions = args.db_versions.split(",")
 
     os.makedirs(args.out_designs_dir, exist_ok=True)
     os.makedirs(args.out_graphs_dir, exist_ok=True)
 
-    kernels = discover_kernels(args.harp_root, args.db_version)
-    print(f"found {len(kernels)} non-Ind kernels in {args.db_version}: {sorted(kernels)}")
+    kernels = discover_kernels(args.harp_root, db_versions)
+    print(f"found {len(kernels)} non-Ind kernels in {db_versions}: {sorted(kernels)}")
     assert not (set(kernels) & set(IND_TEST_KERNELS)), "Ind-test kernel leaked into kernel list -- bug"
 
     n_converted, n_points_total = 0, 0
     for kernel, family in sorted(kernels.items()):
-        db_paths = find_db_files(args.harp_root, family, args.db_version, kernel)
+        db_paths, key_prefixes = [], []
+        for db_version in db_versions:
+            paths = find_db_files(args.harp_root, family, db_version, kernel)
+            db_paths.extend(paths)
+            key_prefixes.extend([f"{db_version}:"] * len(paths))
         if not db_paths:
             print(f"  skip {kernel}: no db files found")
             continue
-        points = load_kernel_points(db_paths)
+        points = load_kernel_points(db_paths, key_prefixes=key_prefixes)
 
         gexf_stem = GRAPH_NAME_OVERRIDES.get(kernel, kernel)
         src_gexf = os.path.join(
