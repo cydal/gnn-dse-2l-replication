@@ -127,6 +127,62 @@ def joint_regression_step(model, joint_aux, batch, device, use_amp=False, vicreg
     return total, losses, out, {"vicreg": vicreg_total.item(), "aux": aux_loss.item(), **components}
 
 
+def joint_ema_step(model, ema_encoder, joint_aux, batch, device, use_amp=False, ema_weight=1.0, aux_weight=1.0):
+    """Item 2, notes/GUIDANCE.md 2026-12-06 (confound isolation): same
+    joint-training harness as joint_regression_step (regression loss plus
+    an auxiliary typed-edge-classification loss, both on `h_full`), but the
+    self-supervised embedding-prediction term swaps VICReg for an EMA
+    target encoder + stop-gradient + simple BYOL-style predictive loss --
+    isolating whether VICReg's specific mechanism is the confound, versus
+    any joint-embedding latent-prediction approach being mismatched to
+    this task. `ema_encoder` is a standalone pretrain_model.Encoder kept in
+    eval()/no-grad and momentum-updated (see pretrain_model.ema_update_encoder)
+    after every optimizer step in the training loop -- it never receives
+    gradients directly."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
+    from pretrain_model import byol_loss
+
+    batch = batch.to(device)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        h_full = F.elu(model.conv_first(batch.x, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs = [h_full]
+        for conv in model.conv_layers:
+            h_full = F.elu(conv(h_full, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs.append(h_full)
+        h_full = model.jkn(layer_outs)
+        g = model.glob(h_full, batch.batch)
+        out = {t: model.mlps[t](g).squeeze(-1) for t in model.targets}
+
+        losses = {t: F.mse_loss(out[t], batch.y[:, i]) for i, t in enumerate(REGRESSION_TARGETS)}
+        regression_loss = sum(losses.values())
+
+        x_masked = batch.x.clone()
+        x_masked[batch.mask_indices] = joint_aux.mask_token.to(batch.x.dtype)
+        h_masked = F.elu(model.conv_first(x_masked, batch.edge_index, edge_attr=batch.edge_attr))
+        layer_outs_m = [h_masked]
+        for conv in model.conv_layers:
+            h_masked = F.elu(conv(h_masked, batch.edge_index, edge_attr=batch.edge_attr))
+            layer_outs_m.append(h_masked)
+        h_masked = model.jkn(layer_outs_m)
+        pred = joint_aux.predictor(h_masked[batch.mask_indices])
+
+    with torch.no_grad():
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            h_target = ema_encoder(batch.x, batch.edge_index, batch.edge_attr)
+        target = h_target[batch.mask_indices].float()
+
+    byol_total = byol_loss(pred.float(), target)
+
+    aux_loss = torch.tensor(0.0, device=device)
+    if batch.pair_src.numel() > 0:
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            logits = joint_aux.edge_classifier(h_full, batch.pair_src, batch.pair_dst)
+        aux_loss = F.cross_entropy(logits.float(), batch.pair_label)
+
+    total = regression_loss + ema_weight * byol_total + aux_weight * aux_loss
+    return total, losses, out, {"byol": byol_total.item(), "aux": aux_loss.item()}
+
+
 def classification_step(model, batch, device, use_amp=False):
     batch = batch.to(device)
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
@@ -275,6 +331,22 @@ def main():
         "joint objective (only used when --joint_vicreg_weight > 0).",
     )
     ap.add_argument(
+        "--joint_ema_weight", type=float, default=0.0,
+        help="item 2, notes/GUIDANCE.md 2026-12-06 (confound isolation): same joint "
+        "harness as --joint_vicreg_weight, but swaps the VICReg objective for an "
+        "EMA target encoder + stop-gradient + simple BYOL-style predictive loss "
+        "(no variance/covariance terms -- collapse is prevented by the EMA/"
+        "stop-gradient asymmetry itself). 0.0 (default) disables this entirely. "
+        "Mutually exclusive with --joint_vicreg_weight. Only supported for "
+        "--task regression.",
+    )
+    ap.add_argument(
+        "--ema_momentum", type=float, default=0.99,
+        help="momentum for the EMA target encoder update (only used when "
+        "--joint_ema_weight > 0); target = momentum*target + (1-momentum)*online, "
+        "applied after every optimizer step.",
+    )
+    ap.add_argument(
         "--structural_features", action="store_true",
         help="item 4, notes/GUIDANCE.md 2026-12-06: append 3 explicit structural "
         "scalars (loop-nesting depth, on-dependency-cycle flag, distance to loop "
@@ -297,12 +369,15 @@ def main():
         print(f"featurizing HLSyn through external encoders from {args.encoders_from}")
 
     joint_vicreg = args.joint_vicreg_weight > 0
-    if joint_vicreg and args.task != "regression":
-        raise ValueError("--joint_vicreg_weight > 0 is only supported for --task regression")
+    joint_ema = args.joint_ema_weight > 0
+    if joint_vicreg and joint_ema:
+        raise ValueError("--joint_vicreg_weight and --joint_ema_weight are mutually exclusive")
+    if (joint_vicreg or joint_ema) and args.task != "regression":
+        raise ValueError("--joint_vicreg_weight/--joint_ema_weight > 0 is only supported for --task regression")
 
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
-        encoders=external_encoders, encoders_tag=encoders_tag, with_pretrain_aux=joint_vicreg,
+        encoders=external_encoders, encoders_tag=encoders_tag, with_pretrain_aux=joint_vicreg or joint_ema,
         structural_features=args.structural_features,
     )
     in_dim = encoders.node_dim + (3 if args.structural_features else 0)
@@ -350,15 +425,17 @@ def main():
         print(f"  missing keys (expected: none): {missing}")
         print(f"  unexpected keys (expected: none): {unexpected}")
     joint_aux = None
-    if joint_vicreg:
+    ema_encoder = None
+    if joint_vicreg or joint_ema:
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
         from pretrain_model import Predictor, EdgeClassifier
 
         class JointAuxModules(nn.Module):
-            """mask_token/predictor/edge_classifier for item 3's joint VICReg
-            training -- same architecture pretrain_model.PretrainModel uses,
-            just living alongside GNN_DSE_2L instead of a separate model so
-            both train end-to-end on the one regression+VICReg objective."""
+            """mask_token/predictor/edge_classifier shared by both item 3's
+            joint VICReg training and item 2's joint EMA/BYOL variant -- same
+            architecture pretrain_model.PretrainModel uses, just living
+            alongside GNN_DSE_2L instead of a separate model so both train
+            end-to-end on the one regression+self-supervised objective."""
 
             def __init__(self, in_dim, hidden=HIDDEN):
                 super().__init__()
@@ -368,7 +445,22 @@ def main():
                 self.edge_classifier = EdgeClassifier(hidden)
 
         joint_aux = JointAuxModules(in_dim).to(device)
-        print(f"joint VICReg training enabled: weight={args.joint_vicreg_weight}, aux_weight={args.joint_aux_weight}")
+        if joint_vicreg:
+            print(f"joint VICReg training enabled: weight={args.joint_vicreg_weight}, aux_weight={args.joint_aux_weight}")
+        else:
+            from pretrain_model import Encoder
+
+            ema_encoder = Encoder(in_dim, encoders.edge_dim).to(device)
+            ema_encoder.conv_first.load_state_dict(model.conv_first.state_dict())
+            for e_conv, m_conv in zip(ema_encoder.conv_layers, model.conv_layers):
+                e_conv.load_state_dict(m_conv.state_dict())
+            for p in ema_encoder.parameters():
+                p.requires_grad_(False)
+            ema_encoder.eval()
+            print(
+                f"joint EMA/BYOL training enabled: weight={args.joint_ema_weight}, "
+                f"aux_weight={args.joint_aux_weight}, momentum={args.ema_momentum}"
+            )
 
     opt_params = list(model.parameters()) + (list(joint_aux.parameters()) if joint_aux else [])
     opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=args.weight_decay)
@@ -401,6 +493,8 @@ def main():
             scaler.load_state_dict(ckpt["scaler_state"])
         if joint_aux is not None and "joint_aux_state" in ckpt:
             joint_aux.load_state_dict(ckpt["joint_aux_state"])
+        if ema_encoder is not None and ckpt.get("ema_encoder_state") is not None:
+            ema_encoder.load_state_dict(ckpt["ema_encoder_state"])
         best_val = ckpt["best_val"]
         best_state = ckpt["best_state"]
         best_val_epoch = ckpt.get("best_val_epoch")
@@ -424,6 +518,11 @@ def main():
                     model, joint_aux, batch, device, use_amp=use_amp,
                     vicreg_weight=args.joint_vicreg_weight, aux_weight=args.joint_aux_weight,
                 )
+            elif joint_ema:
+                loss, _, _, _ = joint_ema_step(
+                    model, ema_encoder, joint_aux, batch, device, use_amp=use_amp,
+                    ema_weight=args.joint_ema_weight, aux_weight=args.joint_aux_weight,
+                )
             elif args.task == "regression":
                 loss, _, _ = regression_step(model, batch, device, use_amp=use_amp)
             else:
@@ -431,6 +530,10 @@ def main():
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
+            if joint_ema:
+                from pretrain_model import ema_update_encoder
+
+                ema_update_encoder(ema_encoder, model.conv_first, model.conv_layers, args.ema_momentum)
             total_loss += loss.item()
             n_batches += 1
 
@@ -485,6 +588,7 @@ def main():
                     "opt_state": opt.state_dict(),
                     "scaler_state": scaler.state_dict(),
                     "joint_aux_state": joint_aux.state_dict() if joint_aux is not None else None,
+                    "ema_encoder_state": ema_encoder.state_dict() if ema_encoder is not None else None,
                     "best_val": best_val,
                     "best_state": best_state,
                     "best_val_epoch": best_val_epoch,

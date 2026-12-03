@@ -113,6 +113,31 @@ def vicreg_loss(z_masked, z_full, pred, mask_indices, inv_weight=25.0, var_weigh
     }
 
 
+def byol_loss(pred, target):
+    """Item 2, notes/GUIDANCE.md 2026-12-06: BYOL-style predictive loss for
+    the EMA/stop-gradient confound-isolation variant -- no variance/
+    covariance terms, since collapse is prevented by the EMA/stop-gradient
+    asymmetry itself rather than an explicit regularizer. `target` must
+    already be detached (computed under the EMA target encoder's
+    no-grad forward in train.py)."""
+    pred = F.normalize(pred, dim=-1)
+    target = F.normalize(target, dim=-1)
+    return (2 - 2 * (pred * target).sum(dim=-1)).mean()
+
+
+@torch.no_grad()
+def ema_update_encoder(target_encoder, online_conv_first, online_conv_layers, momentum):
+    """Momentum-updates `target_encoder` (a standalone `Encoder`) towards
+    the online `GNN_DSE_2L` model's own conv_first/conv_layers (jkn is
+    parameterless, nothing to update there). Called after every optimizer
+    step when --joint_ema_weight > 0."""
+    for pt, po in zip(target_encoder.conv_first.parameters(), online_conv_first.parameters()):
+        pt.data.mul_(momentum).add_(po.data, alpha=1 - momentum)
+    for t_conv, o_conv in zip(target_encoder.conv_layers, online_conv_layers):
+        for pt, po in zip(t_conv.parameters(), o_conv.parameters()):
+            pt.data.mul_(momentum).add_(po.data, alpha=1 - momentum)
+
+
 def transplant_encoder_weights(gnn_dse_2l_model, pretrained_encoder_state_dict, mode="full"):
     """Loads a pretrained `Encoder`'s state_dict (its conv_first/conv_layers/
     jkn weights) into a `model.GNN_DSE_2L` instance's matching flat
