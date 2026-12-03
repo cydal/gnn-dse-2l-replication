@@ -212,6 +212,19 @@ def main():
         "encoder transplants; pooling/MLP heads still train from scratch.",
     )
     ap.add_argument(
+        "--init_from_checkpoint", default=None,
+        help="item 1, notes/GUIDANCE.md 2026-12-06: path to a FULL GNN_DSE_2L "
+        "checkpoint (.pt with a 'model_state' key covering encoder AND regression "
+        "heads, e.g. pretrain_supervised_harp.py's --out) to initialize every weight "
+        "from -- the standard transfer-learning recipe (pretrain whole model on a "
+        "related labeled task, fine-tune on the target task), unlike "
+        "--pretrained_encoder which only ever warm-starts the encoder. Requires exact "
+        "node_dim/edge_dim match (no --encoders_from support needed here since this "
+        "script's pretraining counterpart already featurizes through HLSyn's own "
+        "fitted encoders). Loads weights only -- not a --resume, no optimizer/epoch "
+        "state carried over, fine-tuning starts at epoch 0 with a fresh optimizer.",
+    )
+    ap.add_argument(
         "--transplant_mode", choices=["full", "conv_layers_only"], default="conv_layers_only",
         help="with --pretrained_encoder: 'conv_layers_only' (default) transplants only "
         "conv_layers/jkn (the fixed 512-dim hidden-space part, unaffected by input vocab "
@@ -307,6 +320,19 @@ def main():
         )
         print(f"loaded pretrained encoder from {args.pretrained_encoder} (mode={args.transplant_mode})")
         print(f"  missing keys: {missing}")
+        print(f"  unexpected keys (expected: none): {unexpected}")
+    if args.init_from_checkpoint:
+        ckpt = torch.load(args.init_from_checkpoint, map_location=device)
+        if ckpt.get("node_dim") != encoders.node_dim or ckpt.get("edge_dim") != encoders.edge_dim:
+            raise ValueError(
+                f"--init_from_checkpoint requires exact dims: checkpoint has "
+                f"node_dim={ckpt.get('node_dim')} edge_dim={ckpt.get('edge_dim')}, this run's "
+                f"encoders have node_dim={encoders.node_dim} edge_dim={encoders.edge_dim}."
+            )
+        missing, unexpected = model.load_state_dict(ckpt["model_state"], strict=False)
+        print(f"initialized full model from {args.init_from_checkpoint} "
+              f"(its own best_val_epoch={ckpt.get('best_val_epoch')})")
+        print(f"  missing keys (expected: none): {missing}")
         print(f"  unexpected keys (expected: none): {unexpected}")
     joint_aux = None
     if joint_vicreg:
