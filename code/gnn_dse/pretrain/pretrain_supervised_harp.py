@@ -129,23 +129,33 @@ def main():
         help="number of random hyperspherical directions for the sketched "
         "normality test (only used when --sigreg_weight > 0).",
     )
+    ap.add_argument(
+        "--structural_features", action="store_true",
+        help="notes/GUIDANCE.md 2026-12-08: pretrain with item 4's 3 "
+        "explicit structural columns appended too (see structural_features.py), "
+        "so the pretrained conv_first matches train.py's --structural_features "
+        "in_dim for a clean --init_from_checkpoint load. Off by default -- "
+        "original item-1/item-3 recipe unaffected.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     device = get_device()
     use_amp = not args.no_amp and device.type == "cuda"
     sigreg_enabled = args.sigreg_weight > 0
-    print(f"device: {device}, amp: {use_amp}, sigreg_enabled: {sigreg_enabled}")
+    print(f"device: {device}, amp: {use_amp}, sigreg_enabled: {sigreg_enabled}, structural_features: {args.structural_features}")
 
     hlsyn_kernels = kernel_names(HLSYN_DESIGNS_DIR)
     encoders, _ = fit_encoders(HLSYN_GRAPHS_DIR, hlsyn_kernels)
     print(f"HLSyn-fitted encoders (shared with fine-tuning): node_dim={encoders.node_dim} edge_dim={encoders.edge_dim}")
+    in_dim = encoders.node_dim + (3 if args.structural_features else 0)
 
     harp_kernels = kernel_names(args.harp_designs_dir)
     print(f"HARP kernels: {len(harp_kernels)}")
     _, graph_cache = fit_encoders(args.harp_graphs_dir, harp_kernels)  # only need graph_cache; encoders already fixed above
     graph_assets = build_graph_assets(
         args.harp_graphs_dir, harp_kernels, encoders, graph_cache, with_pretrain_aux=sigreg_enabled,
+        structural_features=args.structural_features,
     )
 
     all_records = []
@@ -163,7 +173,7 @@ def main():
     val_loader = DataLoader(Subset(full_dataset, val_idx), batch_size=args.batch_size, shuffle=False)
     print(f"train={len(train_idx)} val={len(val_idx)}")
 
-    model = GNN_DSE_2L(in_dim=encoders.node_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS).to(device)
+    model = GNN_DSE_2L(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS).to(device)
     opt_params = list(model.parameters())
 
     sigreg_aux = None
@@ -180,7 +190,7 @@ def main():
                 nn.init.normal_(self.mask_token, std=0.02)
                 self.predictor = Predictor(hidden)
 
-        sigreg_aux = SigregAuxModules(encoders.node_dim).to(device)
+        sigreg_aux = SigregAuxModules(in_dim).to(device)
         opt_params += list(sigreg_aux.parameters())
         print(f"SIGReg-alongside-regression enabled: weight={args.sigreg_weight}, directions={args.sigreg_directions}")
 
