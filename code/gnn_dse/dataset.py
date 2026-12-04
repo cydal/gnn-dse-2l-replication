@@ -138,7 +138,35 @@ def build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain
             edge_attr=torch.from_numpy(edge_attr),
             **extra,
         )
+    if structural_features:
+        _normalize_structural_features(assets, kernels)
     return assets
+
+
+def _normalize_structural_features(assets, kernels):
+    """Item 4 fix, notes/GUIDANCE.md 2026-12-07 item 2: the 3 structural
+    columns (see structural_features.py) were previously appended raw
+    (loop-depth counts, -1..N distances) right next to tuned one-hot
+    blocks, with no normalization -- plausible cause of item 4's clearly
+    negative 2026-12-06 result. z-score normalize here, fit ONLY on
+    train kernels' nodes (kernels not in IND_TEST_KERNELS) so Ind-kernel
+    statistics never leak into the normalization, then apply the same
+    (mean, std) to every kernel's structural columns, train and Ind
+    alike. Mutates `assets[*].static` in place, after all per-kernel
+    static matrices are already built -- keeps features.py/
+    base_node_features untouched (still just appends raw values);
+    normalization is purely a dataset-assembly-time step."""
+    from structural_features import STRUCTURAL_FEATURE_DIM
+
+    train_kernels = [k for k in kernels if k not in set(IND_TEST_KERNELS)]
+    train_raw = np.concatenate(
+        [assets[k].static[:, -STRUCTURAL_FEATURE_DIM:] for k in train_kernels], axis=0
+    )
+    mean = train_raw.mean(axis=0)
+    std = train_raw.std(axis=0) + 1e-6
+    for k in assets:
+        cols = assets[k].static[:, -STRUCTURAL_FEATURE_DIM:]
+        assets[k].static[:, -STRUCTURAL_FEATURE_DIM:] = (cols - mean) / std
 
 
 def build_records_for_kernel(designs_dir, kernel, task):
