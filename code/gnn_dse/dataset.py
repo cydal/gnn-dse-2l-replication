@@ -42,7 +42,10 @@ import torch
 from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
-from features import base_node_features, build_edge_index_attr, build_node_matrix, fit_encoders
+from features import (
+    base_node_features, build_edge_index_attr, build_node_matrix, fit_encoders,
+    pragma_value_to_ptype_numeric,
+)
 from graphs import kernel_names
 
 MIN_ALLOWED_LATENCY = 100.0
@@ -196,11 +199,12 @@ class LazyDesignPointDataset(Dataset):
     """torch Dataset of DesignPointRecord that materializes a PyG Data object
     on access, sharing each kernel's static node/edge tensors."""
 
-    def __init__(self, records, graph_assets, encoders, with_pretrain_aux=False, seed=0):
+    def __init__(self, records, graph_assets, encoders, with_pretrain_aux=False, seed=0, numeric_normalizer=None):
         self.records = records
         self.graph_assets = graph_assets
         self.encoders = encoders
         self.with_pretrain_aux = with_pretrain_aux
+        self.numeric_normalizer = numeric_normalizer
         self.rng = random.Random(seed) if with_pretrain_aux else None
 
     def __len__(self):
@@ -211,7 +215,7 @@ class LazyDesignPointDataset(Dataset):
         assets = self.graph_assets[rec.kernel]
         x = build_node_matrix(
             assets.node_ids, assets.node_index, assets.static, assets.pragma_nodes,
-            rec.point, self.encoders,
+            rec.point, self.encoders, numeric_normalizer=self.numeric_normalizer,
         )
         if self.with_pretrain_aux:
             sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
@@ -251,9 +255,30 @@ class LazyDesignPointDataset(Dataset):
         return data
 
 
+def fit_numeric_normalizer(records, graph_assets):
+    """Phase 1.5 (GUIDANCE.md 2026-12-11, variant 2): fit (mean, std) of
+    the raw numeric pragma-value slot over `records` (meant to be called
+    with TRAIN records only -- fit-on-train/apply-to-all, same pattern
+    already used for structural_features.py's normalization fix).
+    Recomputes each record's numeric values directly (reusing
+    pragma_value_to_ptype_numeric) rather than threading through
+    build_node_matrix, since this is a one-time pre-pass over train
+    points only, not a per-epoch cost."""
+    values = []
+    for rec in records:
+        assets = graph_assets[rec.kernel]
+        for _, varname, reduction in assets.pragma_nodes:
+            _, numeric = pragma_value_to_ptype_numeric(rec.point.get(varname), reduction)
+            values.append(numeric)
+    values = np.array(values, dtype=np.float32)
+    mean = float(values.mean())
+    std = float(values.std()) + 1e-6
+    return mean, std
+
+
 def build_dataset(
     designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
-    encoders=None, with_pretrain_aux=False, structural_features=False,
+    encoders=None, with_pretrain_aux=False, structural_features=False, numeric_normalize=False,
 ):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
@@ -309,10 +334,14 @@ def build_dataset(
         records = build_records_for_kernel(designs_dir, kernel, task)
         ind_test_rec.extend(records)
 
+    numeric_normalizer = fit_numeric_normalizer(train_rec, graph_assets) if numeric_normalize else None
+    if numeric_normalizer is not None:
+        print(f"fit numeric pragma-value normalizer on train split: mean={numeric_normalizer[0]:.4f} std={numeric_normalizer[1]:.4f}")
+
     splits = {
-        "train": LazyDesignPointDataset(train_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
-        "val": LazyDesignPointDataset(val_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
-        "trans_test": LazyDesignPointDataset(trans_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
-        "ind_test": LazyDesignPointDataset(ind_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed),
+        "train": LazyDesignPointDataset(train_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed, numeric_normalizer=numeric_normalizer),
+        "val": LazyDesignPointDataset(val_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed, numeric_normalizer=numeric_normalizer),
+        "trans_test": LazyDesignPointDataset(trans_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed, numeric_normalizer=numeric_normalizer),
+        "ind_test": LazyDesignPointDataset(ind_test_rec, graph_assets, encoders, with_pretrain_aux=with_pretrain_aux, seed=split_seed, numeric_normalizer=numeric_normalizer),
     }
     return encoders, graph_assets, splits

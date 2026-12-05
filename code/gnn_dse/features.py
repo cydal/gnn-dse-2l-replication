@@ -186,8 +186,17 @@ def pragma_value_to_ptype_numeric(value, reduction=None):
     return "None", 0.0
 
 
-def build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoders):
-    """static: (N, ntype+itype+ftype+btype). Returns (N, 158) full feature matrix."""
+def build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoders, numeric_normalizer=None):
+    """static: (N, ntype+itype+ftype+btype). Returns (N, 158) full feature matrix.
+
+    `numeric_normalizer`, if given, is a (mean, std) pair -- Phase 1.5
+    (GUIDANCE.md 2026-12-11, variant 2): z-score normalize the raw
+    numeric pragma-value slot (currently concatenated unnormalized,
+    e.g. a TILE/PARALLEL factor like 1, 2, 4, 8, ... sitting right next
+    to 0/1 one-hot columns), fit on the training split only (see
+    dataset.py's fit_numeric_normalizer) and applied uniformly to every
+    split. Off by default (None), so every existing caller is
+    completely unaffected."""
     n = static.shape[0]
     ptype_dim = len(PTYPE_CATEGORIES)
     ptype_numeric = np.zeros((n, ptype_dim + 1), dtype=np.float32)
@@ -199,6 +208,10 @@ def build_node_matrix(node_ids, node_index, static, pragma_nodes, point, encoder
         ptype_cat, numeric = pragma_value_to_ptype_numeric(point.get(varname), reduction)
         ptype_numeric[i, PTYPE_INDEX[ptype_cat]] = 1.0
         ptype_numeric[i, ptype_dim] = numeric
+
+    if numeric_normalizer is not None:
+        mean, std = numeric_normalizer
+        ptype_numeric[:, ptype_dim] = (ptype_numeric[:, ptype_dim] - mean) / std
 
     ntype_dim = len(encoders.ntype.categories_[0])
     itype_dim = len(encoders.itype.categories_[0])

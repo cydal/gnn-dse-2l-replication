@@ -43,19 +43,23 @@ def get_device():
 
 def load_or_build_dataset(
     task, split_seed, force_regen=False, encoders=None, encoders_tag=None,
-    with_pretrain_aux=False, structural_features=False,
+    with_pretrain_aux=False, structural_features=False, numeric_normalize=False,
 ):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
     aux_suffix = "_pretrainaux" if with_pretrain_aux else ""
     struct_suffix = "_structfeat" if structural_features else ""
-    cache_path = os.path.join(CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}.pkl")
+    numnorm_suffix = "_numnorm" if numeric_normalize else ""
+    cache_path = os.path.join(
+        CACHE_DIR, f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}{numnorm_suffix}.pkl",
+    )
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
             return pickle.load(f)
     built_encoders, graph_assets, splits = build_dataset(
         DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders,
         with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
+        numeric_normalize=numeric_normalize,
     )
     with open(cache_path, "wb") as f:
         pickle.dump((built_encoders, graph_assets, splits), f)
@@ -442,6 +446,29 @@ def main():
         "No pretraining/transplant involved; testable directly on the from-scratch "
         "baseline. Off by default, zero effect on existing runs.",
     )
+    ap.add_argument(
+        "--numeric_normalize", action="store_true",
+        help="Phase 1.5 variant 2, notes/GUIDANCE.md 2026-12-11: z-score normalize "
+        "the raw numeric pragma-value feature slot (fit on train split only, applied "
+        "uniformly -- see dataset.fit_numeric_normalizer), instead of leaving it raw/"
+        "unnormalized next to the one-hot/embedding blocks. Off by default.",
+    )
+    ap.add_argument(
+        "--learned_embeddings", action="store_true",
+        help="Phase 1.5 variant 1, notes/GUIDANCE.md 2026-12-11: replace the itype/"
+        "ptype/ftype/btype one-hot blocks with trainable embedding tables (random "
+        "init, trained end-to-end, no external pretraining) -- see "
+        "model.GNN_DSE_2L_LearnedEmbed. Off by default (plain GNN_DSE_2L, one-hot).",
+    )
+    ap.add_argument(
+        "--eval_adaptation", action="store_true",
+        help="notes/GUIDANCE.md 2026-12-11: after training, also run the HLSyn "
+        "few-shot adaptation protocol (eval_utils.run_adaptation_protocol) on the "
+        "selected_by_val checkpoint and report after-adaptation macro Ind RMSE "
+        "alongside Trans/zero-shot-Ind -- the corrected Ind metric this round "
+        "evaluates variants on. Off by default (adds real compute to every run; "
+        "opt in explicitly rather than changing old callers' behavior).",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -467,11 +494,20 @@ def main():
             "supported for --task regression"
         )
 
+    if args.learned_embeddings and args.structural_features:
+        raise ValueError(
+            "--learned_embeddings + --structural_features not supported: "
+            "GNN_DSE_2L_LearnedEmbed's projector assumes the fixed 158-col one-hot "
+            "layout with nothing appended after btype, so structural columns would "
+            "silently get dropped rather than fed to the model."
+        )
+
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
         encoders=external_encoders, encoders_tag=encoders_tag,
         with_pretrain_aux=joint_vicreg or joint_ema or joint_sigreg,
         structural_features=args.structural_features,
+        numeric_normalize=args.numeric_normalize,
     )
     in_dim = encoders.node_dim + (3 if args.structural_features else 0)
     print(
@@ -481,7 +517,24 @@ def main():
     print(f"node feature dim: {encoders.node_dim}, edge feature dim: {encoders.edge_dim}")
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
-    model = GNN_DSE_2L(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
+    if args.learned_embeddings:
+        from model import GNN_DSE_2L_LearnedEmbed
+        from features import PTYPE_CATEGORIES
+
+        model = GNN_DSE_2L_LearnedEmbed(
+            ntype_dim=len(encoders.ntype.categories_[0]),
+            ptype_dim=len(PTYPE_CATEGORIES),
+            itype_dim=len(encoders.itype.categories_[0]),
+            ftype_dim=len(encoders.ftype.categories_[0]),
+            btype_dim=len(encoders.btype.categories_[0]),
+            edge_dim=encoders.edge_dim, targets=targets,
+        ).to(device)
+        print(
+            f"learned embeddings enabled: itype_emb=32 ftype_emb=8 btype_emb=24 "
+            f"ptype_emb=8 (model in_dim={model.embed.out_dim})"
+        )
+    else:
+        model = GNN_DSE_2L(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
     if args.pretrained_encoder:
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
         from pretrain_model import transplant_encoder_weights
@@ -772,6 +825,27 @@ def main():
         print(json.dumps(ind_metrics, indent=2))
 
         results[label] = {"epoch": sel_epoch, "trans_test": trans_metrics, "ind_test": ind_metrics}
+
+        if args.eval_adaptation and args.task == "regression" and label == "selected_by_val":
+            from eval_utils import run_adaptation_protocol
+
+            def model_factory():
+                if args.learned_embeddings:
+                    from model import GNN_DSE_2L_LearnedEmbed
+                    from features import PTYPE_CATEGORIES
+
+                    return GNN_DSE_2L_LearnedEmbed(
+                        ntype_dim=len(encoders.ntype.categories_[0]), ptype_dim=len(PTYPE_CATEGORIES),
+                        itype_dim=len(encoders.itype.categories_[0]), ftype_dim=len(encoders.ftype.categories_[0]),
+                        btype_dim=len(encoders.btype.categories_[0]), edge_dim=encoders.edge_dim, targets=targets,
+                    ).to(device)
+                return GNN_DSE_2L(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=targets).to(device)
+
+            print(f"=== {label}: running HLSyn few-shot adaptation protocol ===")
+            adapt_results = run_adaptation_protocol(model_factory, state, splits["ind_test"], device, verbose=False)
+            print(f"before_adaptation macro: {adapt_results['before_adaptation_macro']:.4f}")
+            print(f"after_adaptation macro: {adapt_results['after_adaptation_macro']:.4f}")
+            results[label]["adaptation"] = adapt_results
 
     out_path = args.out or os.path.join(
         os.path.dirname(__file__), "..", "..", "notes", f"results_{args.task}.json"
