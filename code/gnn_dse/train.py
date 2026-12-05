@@ -294,6 +294,32 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--patience", type=int, default=30)
+    ap.add_argument(
+        "--lr_schedule", choices=["cosine", "plateau", "none"], default="cosine",
+        help="notes/GUIDANCE.md 2026-12-09 standing rule: every Phase 1.5 run must use "
+        "an LR schedule (Phase 1 itself used a fixed LR to match the paper exactly, not "
+        "repeated here). 'cosine' (default): cosine decay over --epochs with a short "
+        "linear warmup (see --lr_warmup_frac). 'plateau': ReduceLROnPlateau on val "
+        "ALL-rmse (see --lr_plateau_patience/--lr_plateau_factor). 'none' only for "
+        "faithfully replicating something that itself used a fixed LR (e.g. the HLSyn "
+        "adaptation protocol's own mini-epoch fine-tuning, implemented separately in "
+        "adapt_hlsyn_protocol.py, not via this flag) -- don't use 'none' for a new "
+        "experiment.",
+    )
+    ap.add_argument(
+        "--lr_warmup_frac", type=float, default=0.03,
+        help="fraction of --epochs spent in linear warmup before cosine decay begins "
+        "(only used when --lr_schedule cosine).",
+    )
+    ap.add_argument(
+        "--lr_plateau_patience", type=int, default=12,
+        help="epochs with no val improvement before ReduceLROnPlateau halves the LR "
+        "(only used when --lr_schedule plateau).",
+    )
+    ap.add_argument(
+        "--lr_plateau_factor", type=float, default=0.5,
+        help="LR multiplier when ReduceLROnPlateau fires (only used when --lr_schedule plateau).",
+    )
     ap.add_argument("--force_regen", action="store_true")
     ap.add_argument(
         "--no_amp", action="store_true",
@@ -538,6 +564,33 @@ def main():
     opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
+    scheduler = None
+    if args.lr_schedule == "cosine":
+        from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
+
+        warmup_epochs = max(1, int(args.lr_warmup_frac * args.epochs))
+        if warmup_epochs < args.epochs:
+            scheduler = SequentialLR(
+                opt,
+                schedulers=[
+                    LinearLR(opt, start_factor=0.1, total_iters=warmup_epochs),
+                    CosineAnnealingLR(opt, T_max=args.epochs - warmup_epochs),
+                ],
+                milestones=[warmup_epochs],
+            )
+        else:
+            scheduler = CosineAnnealingLR(opt, T_max=args.epochs)
+        print(f"LR schedule: cosine, warmup_epochs={warmup_epochs}/{args.epochs}")
+    elif args.lr_schedule == "plateau":
+        from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+        scheduler = ReduceLROnPlateau(
+            opt, mode="min", patience=args.lr_plateau_patience, factor=args.lr_plateau_factor,
+        )
+        print(f"LR schedule: plateau, patience={args.lr_plateau_patience}, factor={args.lr_plateau_factor}")
+    else:
+        print("LR schedule: none (fixed LR) -- only intended for faithful protocol replication, not new experiments")
+
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
     val_loader = to_loader(splits["val"], args.batch_size, shuffle=False)
     trans_test_loader = to_loader(splits["trans_test"], args.batch_size, shuffle=False)
@@ -563,6 +616,8 @@ def main():
         opt.load_state_dict(ckpt["opt_state"])
         if "scaler_state" in ckpt:
             scaler.load_state_dict(ckpt["scaler_state"])
+        if scheduler is not None and ckpt.get("scheduler_state") is not None:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
         if joint_aux is not None and "joint_aux_state" in ckpt:
             joint_aux.load_state_dict(ckpt["joint_aux_state"])
         if ema_encoder is not None and ckpt.get("ema_encoder_state") is not None:
@@ -634,7 +689,13 @@ def main():
                 f"val_f1={val_metrics['f1']:.4f} ind_f1={ind_metrics_epoch['f1']:.4f}"
             )
 
-        print(f"{msg} ({time.time() - t0:.1f}s)")
+        print(f"{msg} lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)")
+
+        if scheduler is not None:
+            if args.lr_schedule == "plateau":
+                scheduler.step(val_score)
+            else:
+                scheduler.step()
 
         improved_val = val_score < best_val
         if improved_val:
@@ -665,6 +726,7 @@ def main():
                     "model_state": model.state_dict(),
                     "opt_state": opt.state_dict(),
                     "scaler_state": scaler.state_dict(),
+                    "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
                     "joint_aux_state": joint_aux.state_dict() if joint_aux is not None else None,
                     "ema_encoder_state": ema_encoder.state_dict() if ema_encoder is not None else None,
                     "best_val": best_val,
