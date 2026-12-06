@@ -44,6 +44,7 @@ def get_device():
 def load_or_build_dataset(
     task, split_seed, force_regen=False, encoders=None, encoders_tag=None,
     with_pretrain_aux=False, structural_features=False, numeric_normalize=False, typed_edges=False,
+    critical_path_feature=False, ii_estimate_feature=False,
 ):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
@@ -51,9 +52,12 @@ def load_or_build_dataset(
     struct_suffix = "_structfeat" if structural_features else ""
     numnorm_suffix = "_numnorm" if numeric_normalize else ""
     typededge_suffix = "_typededge" if typed_edges else ""
+    cp_suffix = "_critpath" if critical_path_feature else ""
+    ii_suffix = "_iiest" if ii_estimate_feature else ""
     cache_path = os.path.join(
         CACHE_DIR,
-        f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}{numnorm_suffix}{typededge_suffix}.pkl",
+        f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}{numnorm_suffix}"
+        f"{typededge_suffix}{cp_suffix}{ii_suffix}.pkl",
     )
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
@@ -62,6 +66,7 @@ def load_or_build_dataset(
         DESIGNS_DIR, GRAPHS_DIR, task=task, split_seed=split_seed, encoders=encoders,
         with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
         numeric_normalize=numeric_normalize, typed_edges=typed_edges,
+        critical_path_feature=critical_path_feature, ii_estimate_feature=ii_estimate_feature,
     )
     with open(cache_path, "wb") as f:
         pickle.dump((built_encoders, graph_assets, splits), f)
@@ -481,6 +486,24 @@ def main():
         "features.build_edge_index_attr_typed. Adds new synthetic edges for "
         "memory-alias pairs that have no direct graph edge. Off by default.",
     )
+    ap.add_argument(
+        "--critical_path_feature", action="store_true",
+        help="Phase 1.5 Track B item 2 (scoped down -- see domain_features.py's "
+        "docstring for what's NOT implemented), notes/GUIDANCE.md 2026-12-12: append "
+        "1 explicit per-node feature, weighted critical-path length in estimated "
+        "latency cycles (not unweighted hop count) from any DAG entry, using a rough "
+        "per-opcode latency table. Z-score normalized, fit on train kernels only. "
+        "Off by default.",
+    )
+    ap.add_argument(
+        "--ii_estimate_feature", action="store_true",
+        help="Phase 1.5 Track B item 3, notes/GUIDANCE.md 2026-12-12: append 1 "
+        "explicit per-node feature, a recurrence-distance/Initiation-Interval "
+        "lower-bound estimate per loop (built on item 1's loop-carried-dependency "
+        "detection and item 2's weighted critical path) -- see "
+        "domain_features.compute_ii_estimate. Z-score normalized, fit on train "
+        "kernels only. Off by default.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -506,12 +529,13 @@ def main():
             "supported for --task regression"
         )
 
-    if args.learned_embeddings and args.structural_features:
+    if args.learned_embeddings and (args.structural_features or args.critical_path_feature or args.ii_estimate_feature):
         raise ValueError(
-            "--learned_embeddings + --structural_features not supported: "
-            "GNN_DSE_2L_LearnedEmbed's projector assumes the fixed 158-col one-hot "
-            "layout with nothing appended after btype, so structural columns would "
-            "silently get dropped rather than fed to the model."
+            "--learned_embeddings + --structural_features/--critical_path_feature/"
+            "--ii_estimate_feature not supported: GNN_DSE_2L_LearnedEmbed's projector "
+            "assumes the fixed 158-col one-hot layout with nothing appended after "
+            "btype, so extra columns would silently get dropped rather than fed to "
+            "the model."
         )
 
     encoders, graph_assets, splits = load_or_build_dataset(
@@ -521,15 +545,22 @@ def main():
         structural_features=args.structural_features,
         numeric_normalize=args.numeric_normalize,
         typed_edges=args.typed_edges,
+        critical_path_feature=args.critical_path_feature,
+        ii_estimate_feature=args.ii_estimate_feature,
     )
-    in_dim = encoders.node_dim + (3 if args.structural_features else 0)
+    extra_node_dims = (
+        (3 if args.structural_features else 0)
+        + (1 if args.critical_path_feature else 0)
+        + (1 if args.ii_estimate_feature else 0)
+    )
+    in_dim = encoders.node_dim + extra_node_dims
     from features import TYPED_EDGE_DIM
     edge_dim = encoders.edge_dim + (TYPED_EDGE_DIM if args.typed_edges else 0)
     print(
         f"train={len(splits['train'])} val={len(splits['val'])} "
         f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"
     )
-    print(f"node feature dim: {encoders.node_dim}, edge feature dim: {edge_dim} (typed_edges={args.typed_edges})")
+    print(f"node feature dim: {in_dim} (base {encoders.node_dim} + extra {extra_node_dims}), edge feature dim: {edge_dim} (typed_edges={args.typed_edges})")
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
     if args.learned_embeddings:

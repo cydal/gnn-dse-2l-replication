@@ -116,12 +116,15 @@ class DesignPointRecord:
 
 def build_graph_assets(
     graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False, structural_features=False,
-    typed_edges=False,
+    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False,
 ):
     assets = {}
     for kernel in kernels:
         G, pragma_nodes = graph_cache[kernel]
-        node_ids, node_index, static = base_node_features(G, encoders, structural_features=structural_features)
+        node_ids, node_index, static = base_node_features(
+            G, encoders, structural_features=structural_features,
+            critical_path_feature=critical_path_feature, ii_estimate_feature=ii_estimate_feature,
+        )
         extra = {}
         if with_pretrain_aux or typed_edges:
             sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
@@ -148,35 +151,60 @@ def build_graph_assets(
             edge_attr=torch.from_numpy(edge_attr),
             **extra,
         )
+    # Trailing extra-feature blocks are appended in this fixed order by
+    # base_node_features: [structural(3)?][critical_path(1)?][ii_estimate(1)?].
+    # Each gets its OWN independent fit-on-train-only z-score normalization
+    # (very different native scales/distributions), not one combined fit --
+    # same pattern/reasoning as the item-4 fix below, generalized.
+    offset = 0
     if structural_features:
-        _normalize_structural_features(assets, kernels)
+        from structural_features import STRUCTURAL_FEATURE_DIM
+
+        _normalize_trailing_block(assets, kernels, offset, STRUCTURAL_FEATURE_DIM)
+        offset += STRUCTURAL_FEATURE_DIM
+    if critical_path_feature:
+        from domain_features import CRITICAL_PATH_FEATURE_DIM
+
+        _normalize_trailing_block(assets, kernels, offset, CRITICAL_PATH_FEATURE_DIM)
+        offset += CRITICAL_PATH_FEATURE_DIM
+    if ii_estimate_feature:
+        from domain_features import II_ESTIMATE_FEATURE_DIM
+
+        _normalize_trailing_block(assets, kernels, offset, II_ESTIMATE_FEATURE_DIM)
+        offset += II_ESTIMATE_FEATURE_DIM
     return assets
 
 
-def _normalize_structural_features(assets, kernels):
-    """Item 4 fix, notes/GUIDANCE.md 2026-12-07 item 2: the 3 structural
-    columns (see structural_features.py) were previously appended raw
-    (loop-depth counts, -1..N distances) right next to tuned one-hot
-    blocks, with no normalization -- plausible cause of item 4's clearly
-    negative 2026-12-06 result. z-score normalize here, fit ONLY on
-    train kernels' nodes (kernels not in IND_TEST_KERNELS) so Ind-kernel
+def _normalize_trailing_block(assets, kernels, offset_from_end, width):
+    """Item 4 fix, notes/GUIDANCE.md 2026-12-07 item 2 (generalized
+    2026-12-12 for Track B items 2-3's own extra feature columns): a
+    `width`-column block starting `offset_from_end` columns before the
+    end of `static` was previously appended raw, with no normalization
+    -- plausible/confirmed cause of negative results for features
+    appended this way. z-score normalize here, fit ONLY on train
+    kernels' nodes (kernels not in IND_TEST_KERNELS) so Ind-kernel
     statistics never leak into the normalization, then apply the same
-    (mean, std) to every kernel's structural columns, train and Ind
-    alike. Mutates `assets[*].static` in place, after all per-kernel
-    static matrices are already built -- keeps features.py/
-    base_node_features untouched (still just appends raw values);
-    normalization is purely a dataset-assembly-time step."""
-    from structural_features import STRUCTURAL_FEATURE_DIM
+    (mean, std) to every kernel's block, train and Ind alike. Mutates
+    `assets[*].static` in place; features.py/base_node_features stays
+    untouched (still just appends raw values) -- normalization is
+    purely a dataset-assembly-time step."""
+    def _slice(static):
+        n_cols = static.shape[1]
+        start = n_cols - offset_from_end - width
+        end = n_cols - offset_from_end
+        return start, end
 
     train_kernels = [k for k in kernels if k not in set(IND_TEST_KERNELS)]
-    train_raw = np.concatenate(
-        [assets[k].static[:, -STRUCTURAL_FEATURE_DIM:] for k in train_kernels], axis=0
-    )
+    train_raw = []
+    for k in train_kernels:
+        start, end = _slice(assets[k].static)
+        train_raw.append(assets[k].static[:, start:end])
+    train_raw = np.concatenate(train_raw, axis=0)
     mean = train_raw.mean(axis=0)
     std = train_raw.std(axis=0) + 1e-6
     for k in assets:
-        cols = assets[k].static[:, -STRUCTURAL_FEATURE_DIM:]
-        assets[k].static[:, -STRUCTURAL_FEATURE_DIM:] = (cols - mean) / std
+        start, end = _slice(assets[k].static)
+        assets[k].static[:, start:end] = (assets[k].static[:, start:end] - mean) / std
 
 
 def build_records_for_kernel(designs_dir, kernel, task):
@@ -286,7 +314,7 @@ def fit_numeric_normalizer(records, graph_assets):
 def build_dataset(
     designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
     encoders=None, with_pretrain_aux=False, structural_features=False, numeric_normalize=False,
-    typed_edges=False,
+    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False,
 ):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
@@ -316,6 +344,7 @@ def build_dataset(
     graph_assets = build_graph_assets(
         graphs_dir, kernels, encoders, graph_cache,
         with_pretrain_aux=with_pretrain_aux, structural_features=structural_features, typed_edges=typed_edges,
+        critical_path_feature=critical_path_feature, ii_estimate_feature=ii_estimate_feature,
     )
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]

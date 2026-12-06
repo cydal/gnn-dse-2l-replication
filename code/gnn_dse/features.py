@@ -107,7 +107,7 @@ def fit_encoders(graphs_dir, kernels):
     return encoders, graph_cache
 
 
-def base_node_features(G, encoders, structural_features=False):
+def base_node_features(G, encoders, structural_features=False, critical_path_feature=False, ii_estimate_feature=False):
     """Static per-node [ntype|itype|ftype|btype|(structural)] features,
     shared across all design points of a kernel; pragma-dependent slots
     are left as zero and filled in per design point by
@@ -156,6 +156,15 @@ def base_node_features(G, encoders, structural_features=False):
         from structural_features import compute_structural_features
 
         blocks_to_concat.append(compute_structural_features(G))
+    if critical_path_feature or ii_estimate_feature:
+        from domain_features import compute_critical_path, compute_ii_estimate, find_natural_loops
+
+        loops = find_natural_loops(G)
+        cp = compute_critical_path(G, loops=loops)
+        if critical_path_feature:
+            blocks_to_concat.append(cp.reshape(-1, 1))
+        if ii_estimate_feature:
+            blocks_to_concat.append(compute_ii_estimate(G, loops=loops, critical_path=cp).reshape(-1, 1))
 
     static = np.concatenate(blocks_to_concat, axis=1).astype(np.float32)
     return node_ids, node_index, static
