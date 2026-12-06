@@ -103,6 +103,12 @@ class GraphAssets:
     loops: list = None
     lc_edges: object = None
     alias_pairs: object = None
+    # Only populated when decoupled_feature is set (GUIDANCE.md 2026-12-14
+    # item 1): the raw structural scalar(s), kept SEPARATE from `static`
+    # (not concatenated into the node-feature vector) so the model can
+    # route it through its own decoupled projection instead -- see
+    # model.GNN_DSE_2L_DecoupledStruct.
+    struct_static: np.ndarray = None
 
 
 @dataclass
@@ -116,7 +122,7 @@ class DesignPointRecord:
 
 def build_graph_assets(
     graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False, structural_features=False,
-    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False,
+    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False, decoupled_feature=None,
 ):
     assets = {}
     for kernel in kernels:
@@ -141,6 +147,19 @@ def build_graph_assets(
         else:
             edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
 
+        struct_static = None
+        if decoupled_feature is not None:
+            from domain_features import compute_critical_path, compute_ii_estimate, find_natural_loops as _fnl
+
+            d_loops = _fnl(G)
+            if decoupled_feature == "critical_path":
+                struct_static = compute_critical_path(G, loops=d_loops).reshape(-1, 1)
+            elif decoupled_feature == "ii_estimate":
+                cp = compute_critical_path(G, loops=d_loops)
+                struct_static = compute_ii_estimate(G, loops=d_loops, critical_path=cp).reshape(-1, 1)
+            else:
+                raise ValueError(f"unknown decoupled_feature: {decoupled_feature!r}")
+
         assets[kernel] = GraphAssets(
             kernel=kernel,
             node_ids=node_ids,
@@ -149,6 +168,7 @@ def build_graph_assets(
             pragma_nodes=pragma_nodes,
             edge_index=torch.from_numpy(edge_index),
             edge_attr=torch.from_numpy(edge_attr),
+            struct_static=struct_static,
             **extra,
         )
     # Trailing extra-feature blocks are appended in this fixed order by
@@ -172,7 +192,21 @@ def build_graph_assets(
 
         _normalize_trailing_block(assets, kernels, offset, II_ESTIMATE_FEATURE_DIM)
         offset += II_ESTIMATE_FEATURE_DIM
+    if decoupled_feature is not None:
+        _normalize_struct_static(assets, kernels)
     return assets
+
+
+def _normalize_struct_static(assets, kernels):
+    """Same fit-on-train-only z-score normalization as _normalize_trailing_block,
+    applied to the SEPARATE struct_static array (GUIDANCE.md 2026-12-14 item 1's
+    decoupled-projection path) instead of a trailing column of `static`."""
+    train_kernels = [k for k in kernels if k not in set(IND_TEST_KERNELS)]
+    train_raw = np.concatenate([assets[k].struct_static for k in train_kernels], axis=0)
+    mean = train_raw.mean(axis=0)
+    std = train_raw.std(axis=0) + 1e-6
+    for k in assets:
+        assets[k].struct_static = (assets[k].struct_static - mean) / std
 
 
 def _normalize_trailing_block(assets, kernels, offset_from_end, width):
@@ -287,6 +321,8 @@ class LazyDesignPointDataset(Dataset):
         data.y = rec.y
         if rec.raw_perf is not None:
             data.raw_perf = torch.tensor([rec.raw_perf], dtype=torch.float32)
+        if assets.struct_static is not None:
+            data.x_struct = torch.from_numpy(assets.struct_static.astype(np.float32))
         return data
 
 
@@ -314,7 +350,7 @@ def fit_numeric_normalizer(records, graph_assets):
 def build_dataset(
     designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
     encoders=None, with_pretrain_aux=False, structural_features=False, numeric_normalize=False,
-    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False,
+    typed_edges=False, critical_path_feature=False, ii_estimate_feature=False, decoupled_feature=None,
 ):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
@@ -345,6 +381,7 @@ def build_dataset(
         graphs_dir, kernels, encoders, graph_cache,
         with_pretrain_aux=with_pretrain_aux, structural_features=structural_features, typed_edges=typed_edges,
         critical_path_feature=critical_path_feature, ii_estimate_feature=ii_estimate_feature,
+        decoupled_feature=decoupled_feature,
     )
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]

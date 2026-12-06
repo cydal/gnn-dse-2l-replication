@@ -44,7 +44,7 @@ def get_device():
 def load_or_build_dataset(
     task, split_seed, force_regen=False, encoders=None, encoders_tag=None,
     with_pretrain_aux=False, structural_features=False, numeric_normalize=False, typed_edges=False,
-    critical_path_feature=False, ii_estimate_feature=False,
+    critical_path_feature=False, ii_estimate_feature=False, decoupled_feature=None,
 ):
     os.makedirs(CACHE_DIR, exist_ok=True)
     tag_suffix = f"_{encoders_tag}" if encoders_tag else ""
@@ -54,10 +54,11 @@ def load_or_build_dataset(
     typededge_suffix = "_typededge" if typed_edges else ""
     cp_suffix = "_critpath" if critical_path_feature else ""
     ii_suffix = "_iiest" if ii_estimate_feature else ""
+    decoupled_suffix = f"_decoupled_{decoupled_feature}" if decoupled_feature else ""
     cache_path = os.path.join(
         CACHE_DIR,
         f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}{numnorm_suffix}"
-        f"{typededge_suffix}{cp_suffix}{ii_suffix}.pkl",
+        f"{typededge_suffix}{cp_suffix}{ii_suffix}{decoupled_suffix}.pkl",
     )
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:
@@ -67,6 +68,7 @@ def load_or_build_dataset(
         with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
         numeric_normalize=numeric_normalize, typed_edges=typed_edges,
         critical_path_feature=critical_path_feature, ii_estimate_feature=ii_estimate_feature,
+        decoupled_feature=decoupled_feature,
     )
     with open(cache_path, "wb") as f:
         pickle.dump((built_encoders, graph_assets, splits), f)
@@ -77,10 +79,34 @@ def to_loader(dataset, batch_size, shuffle):
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
 
+def _model_forward_for_eval_utils(model, batch, device):
+    """eval_utils.run_adaptation_protocol's forward_fn signature
+    (model, batch, device) -> (out_dict, y) -- for
+    GNN_DSE_2L_DecoupledStruct specifically (needs batch.x_struct)."""
+    batch = batch.to(device)
+    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.x_struct)
+    return out, batch.y
+
+
+def _model_forward(model, batch):
+    """GUIDANCE.md 2026-12-14 item 1: GNN_DSE_2L_DecoupledStruct needs an
+    extra `x_struct` argument (its own decoupled structural-feature
+    projection, added to the embedding after conv_first -- see
+    model.py) that plain GNN_DSE_2L/GNN_DSE_2L_LearnedEmbed don't take.
+    `batch.x_struct` is only present when --decoupled_feature was set at
+    dataset-build time (PyG's Batch collation carries it through
+    automatically, same as `x`), so this dispatches on its presence
+    rather than needing every call site to know which model/dataset
+    combination is active."""
+    if hasattr(batch, "x_struct"):
+        return model(batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.x_struct)
+    return model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+
+
 def regression_step(model, batch, device, use_amp=False):
     batch = batch.to(device)
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        out = _model_forward(model, batch)
         losses = {}
         for i, t in enumerate(REGRESSION_TARGETS):
             pred = out[t]
@@ -245,7 +271,7 @@ def joint_ema_step(model, ema_encoder, joint_aux, batch, device, use_amp=False, 
 def classification_step(model, batch, device, use_amp=False):
     batch = batch.to(device)
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-        out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        out = _model_forward(model, batch)
         logits = out["valid"]
         target = batch.y[:, 0]
         loss = F.binary_cross_entropy_with_logits(logits, target)
@@ -261,7 +287,7 @@ def evaluate_regression(model, loader, device, use_amp=False):
     for batch in loader:
         batch = batch.to(device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+            out = _model_forward(model, batch)
         bsz = batch.y.size(0)
         n += bsz
         for i, t in enumerate(REGRESSION_TARGETS):
@@ -282,7 +308,7 @@ def evaluate_classification(model, loader, device, use_amp=False):
     for batch in loader:
         batch = batch.to(device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+            out = _model_forward(model, batch)
         pred = (torch.sigmoid(out["valid"].float()) >= 0.5).float()
         target = batch.y[:, 0]
         correct += (pred == target).sum().item()
@@ -504,6 +530,17 @@ def main():
         "domain_features.compute_ii_estimate. Z-score normalized, fit on train "
         "kernels only. Off by default.",
     )
+    ap.add_argument(
+        "--decoupled_feature", choices=["critical_path", "ii_estimate"], default=None,
+        help="Phase 1.5 (GUIDANCE.md 2026-12-14, item 1): inject the named structural "
+        "feature via a DECOUPLED projection (model.GNN_DSE_2L_DecoupledStruct) instead "
+        "of raw concatenation into the node-feature vector -- its own small learned "
+        "MLP projects it into hidden space, added to the node embedding right after "
+        "conv_first's own projection (GPS/Graphormer pattern), not concatenated into "
+        "the raw input. Mutually exclusive with --critical_path_feature/"
+        "--ii_estimate_feature/--structural_features/--learned_embeddings (those all "
+        "change in_dim; this doesn't touch in_dim at all). Off by default.",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -537,6 +574,18 @@ def main():
             "btype, so extra columns would silently get dropped rather than fed to "
             "the model."
         )
+    if args.decoupled_feature and (
+        args.structural_features or args.critical_path_feature or args.ii_estimate_feature
+        or args.learned_embeddings or joint_vicreg or joint_ema or joint_sigreg
+    ):
+        raise ValueError(
+            "--decoupled_feature is mutually exclusive with --structural_features/"
+            "--critical_path_feature/--ii_estimate_feature (redundant -- same "
+            "underlying feature via a different injection path) and with "
+            "--learned_embeddings/--joint_*_weight (the joint_* inline forward "
+            "functions and GNN_DSE_2L_LearnedEmbed don't know about the extra "
+            "x_struct argument GNN_DSE_2L_DecoupledStruct needs)."
+        )
 
     encoders, graph_assets, splits = load_or_build_dataset(
         args.task, args.split_seed, force_regen=args.force_regen,
@@ -547,6 +596,7 @@ def main():
         typed_edges=args.typed_edges,
         critical_path_feature=args.critical_path_feature,
         ii_estimate_feature=args.ii_estimate_feature,
+        decoupled_feature=args.decoupled_feature,
     )
     extra_node_dims = (
         (3 if args.structural_features else 0)
@@ -560,10 +610,17 @@ def main():
         f"train={len(splits['train'])} val={len(splits['val'])} "
         f"trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}"
     )
-    print(f"node feature dim: {in_dim} (base {encoders.node_dim} + extra {extra_node_dims}), edge feature dim: {edge_dim} (typed_edges={args.typed_edges})")
+    print(f"node feature dim: {in_dim} (base {encoders.node_dim} + extra {extra_node_dims}), edge feature dim: {edge_dim} (typed_edges={args.typed_edges}, decoupled_feature={args.decoupled_feature})")
 
     targets = REGRESSION_TARGETS if args.task == "regression" else ["valid"]
-    if args.learned_embeddings:
+    if args.decoupled_feature:
+        from model import GNN_DSE_2L_DecoupledStruct
+
+        model = GNN_DSE_2L_DecoupledStruct(
+            in_dim=encoders.node_dim, edge_dim=edge_dim, targets=targets, struct_dim=1,
+        ).to(device)
+        print(f"decoupled-projection structural feature enabled: {args.decoupled_feature}")
+    elif args.learned_embeddings:
         from model import GNN_DSE_2L_LearnedEmbed
         from features import PTYPE_CATEGORIES
 
@@ -873,9 +930,15 @@ def main():
         results[label] = {"epoch": sel_epoch, "trans_test": trans_metrics, "ind_test": ind_metrics}
 
         if args.eval_adaptation and args.task == "regression" and label == "selected_by_val":
-            from eval_utils import run_adaptation_protocol
+            from eval_utils import run_adaptation_protocol, default_forward_fn
 
             def model_factory():
+                if args.decoupled_feature:
+                    from model import GNN_DSE_2L_DecoupledStruct
+
+                    return GNN_DSE_2L_DecoupledStruct(
+                        in_dim=encoders.node_dim, edge_dim=edge_dim, targets=targets, struct_dim=1,
+                    ).to(device)
                 if args.learned_embeddings:
                     from model import GNN_DSE_2L_LearnedEmbed
                     from features import PTYPE_CATEGORIES
@@ -888,7 +951,10 @@ def main():
                 return GNN_DSE_2L(in_dim=in_dim, edge_dim=edge_dim, targets=targets).to(device)
 
             print(f"=== {label}: running HLSyn few-shot adaptation protocol ===")
-            adapt_results = run_adaptation_protocol(model_factory, state, splits["ind_test"], device, verbose=False)
+            adapt_results = run_adaptation_protocol(
+                model_factory, state, splits["ind_test"], device, verbose=False,
+                forward_fn=_model_forward_for_eval_utils if args.decoupled_feature else default_forward_fn,
+            )
             print(f"before_adaptation macro: {adapt_results['before_adaptation_macro']:.4f}")
             print(f"after_adaptation macro: {adapt_results['after_adaptation_macro']:.4f}")
             results[label]["adaptation"] = adapt_results

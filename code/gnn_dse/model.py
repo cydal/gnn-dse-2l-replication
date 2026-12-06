@@ -66,6 +66,59 @@ class GNN_DSE_2L(nn.Module):
         return out
 
 
+class GNN_DSE_2L_DecoupledStruct(nn.Module):
+    """Phase 1.5 (GUIDANCE.md 2026-12-14, item 1): same architecture as
+    GNN_DSE_2L (conv_first/conv_layers/jkn/glob/mlps unchanged, same
+    `in_dim` as the plain one-hot baseline -- no structural scalar
+    concatenated into the raw node-feature vector), but with a
+    **decoupled-projection** injection path for Track B's structural
+    features, retrying the raw-concatenation approach that already
+    failed (see notes/STATUS.md 2026-12-06's diagnostic: the features
+    were demonstrably *used*, not ignored, by the model -- so the raw-
+    concatenation injection point itself, not "the model can't see it",
+    is the suspect).
+
+    GPS/Graphormer pattern: the structural scalar(s) go through their
+    OWN small learned MLP projection (`struct_proj`, independent of
+    conv_first's own one-hot/categorical projection) into the *same*
+    hidden dimension, then get ADDED to the node embedding right after
+    conv_first's projection -- combining in embedding space, not raw
+    input-feature space, specifically to avoid the scale/distribution
+    clash a raw one-hot-vs-real-valued-scalar concatenation creates.
+    Added once, after conv_first, not re-added at every conv_layers
+    step (matching how positional/structural encodings are typically
+    injected once at the input stage in this literature, not
+    re-injected per layer)."""
+
+    def __init__(self, in_dim, edge_dim, targets, struct_dim=1, num_layers=2, hidden=HIDDEN):
+        super().__init__()
+        self.targets = targets
+        self.conv_first = TransformerConv(in_dim, hidden, heads=1, edge_dim=edge_dim)
+        self.struct_proj = nn.Sequential(
+            nn.Linear(struct_dim, hidden), nn.ReLU(), nn.Linear(hidden, hidden),
+        )
+        self.conv_layers = nn.ModuleList(
+            TransformerConv(hidden, hidden, heads=1, edge_dim=edge_dim)
+            for _ in range(num_layers - 1)
+        )
+        self.jkn = JumpingKnowledge("max")
+        gate_nn = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+        self.glob = GlobalAttention(gate_nn)
+        self.mlps = nn.ModuleDict({t: MLP() for t in targets})
+
+    def forward(self, x, edge_index, edge_attr, batch, x_struct):
+        h = F.elu(self.conv_first(x, edge_index, edge_attr=edge_attr))
+        h = h + self.struct_proj(x_struct)
+        layer_outs = [h]
+        for conv in self.conv_layers:
+            h = F.elu(conv(h, edge_index, edge_attr=edge_attr))
+            layer_outs.append(h)
+        h = self.jkn(layer_outs)
+        g = self.glob(h, batch)
+        out = {t: self.mlps[t](g).squeeze(-1) for t in self.targets}
+        return out
+
+
 class LearnedEmbeddingProjector(nn.Module):
     """Phase 1.5 (GUIDANCE.md 2026-12-11, variant 1): replaces the itype/
     ptype/ftype/btype one-hot blocks with trainable embedding tables,
