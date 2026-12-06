@@ -246,3 +246,80 @@ def build_edge_index_attr(G, node_index, encoders):
     else:
         edge_attr = np.zeros((0, encoders.edge_dim), dtype=np.float32)
     return edge_index, edge_attr
+
+
+TYPED_EDGE_CATEGORIES = ["control", "data", "loop_carried", "alias"]
+TYPED_EDGE_DIM = len(TYPED_EDGE_CATEGORIES)
+
+
+def build_edge_index_attr_typed(G, node_index, encoders, lc_edges, alias_pairs):
+    """Phase 1.5, Track B item 1 (GUIDANCE.md 2026-12-12): extends
+    build_edge_index_attr's [flow onehot | position onehot] edge_attr
+    with 4 more explicit typed-edge columns [control | data |
+    loop_carried | alias] fed directly into the message-passing layer
+    as a first-class input feature -- not a pretraining/classification
+    target, unlike the closed thread's reuse of the same underlying
+    heuristics (pretrain/programl_graph.py's label_loop_carried_edges/
+    find_memory_alias_pairs, reused here as-is, not reimplemented).
+
+    `lc_edges`/`alias_pairs` are the SAME heuristic outputs the closed
+    thread's auxiliary edge-classification task used:
+    `lc_edges` (set of (a, b) node-id pairs): a DATA edge already
+      present in G, flagged loop_carried=1 in addition to data=1 (not
+      instead of -- it's still a data edge, just a special kind).
+    `alias_pairs` (set of frozenset({a, b}) node-id pairs): these are
+      NOT necessarily existing edges in G (memory-alias is an inferred
+      relationship between two memory ops that may have no direct graph
+      edge at all) -- so unlike loop_carried, representing this as an
+      edge *feature* requires adding NEW edges to the graph connecting
+      each aliased pair (both directions, since GNN message passing is
+      directional and alias is symmetric). These synthetic edges carry
+      no native flow/position meaning, so their flow/position columns
+      are zeroed (documented padding, not a meaningful "no-flow"
+      category) -- only the alias one-hot column is populated.
+    """
+    srcs, dsts, flows, positions, control_col, data_col, lc_col, alias_col = [], [], [], [], [], [], [], []
+    for u, v, attrs in G.edges(data=True):
+        srcs.append(node_index[u])
+        dsts.append(node_index[v])
+        flows.append(attrs.get("flow"))
+        positions.append(attrs.get("position"))
+        is_control = 1.0 if attrs.get("flow") == 0 else 0.0
+        is_data = 1.0 if attrs.get("flow") == 1 else 0.0
+        is_lc = 1.0 if is_data and (u, v) in lc_edges else 0.0
+        control_col.append(is_control)
+        data_col.append(is_data)
+        lc_col.append(is_lc)
+        alias_col.append(0.0)
+
+    n_native = len(srcs)
+    for pair in alias_pairs:
+        a, b = tuple(pair)
+        for u, v in [(a, b), (b, a)]:
+            if u not in node_index or v not in node_index:
+                continue
+            srcs.append(node_index[u])
+            dsts.append(node_index[v])
+            flows.append(None)
+            positions.append(None)
+            control_col.append(0.0)
+            data_col.append(0.0)
+            lc_col.append(0.0)
+            alias_col.append(1.0)
+
+    edge_index = np.array([srcs, dsts], dtype=np.int64)
+    if n_native > 0:
+        flow_arr = np.array(flows[:n_native], dtype=object).reshape(-1, 1)
+        position_arr = np.array(positions[:n_native], dtype=object).reshape(-1, 1)
+        native_flow_pos = np.concatenate(
+            [encoders.flow.transform(flow_arr), encoders.position.transform(position_arr)], axis=1,
+        ).astype(np.float32)
+    else:
+        native_flow_pos = np.zeros((0, len(encoders.flow.categories_[0]) + len(encoders.position.categories_[0])), dtype=np.float32)
+    n_alias = len(srcs) - n_native
+    alias_flow_pos = np.zeros((n_alias, native_flow_pos.shape[1]), dtype=np.float32)
+    flow_pos = np.concatenate([native_flow_pos, alias_flow_pos], axis=0)
+
+    typed_cols = np.stack([control_col, data_col, lc_col, alias_col], axis=1).astype(np.float32)
+    edge_attr = np.concatenate([flow_pos, typed_cols], axis=1)
+    return edge_index, edge_attr

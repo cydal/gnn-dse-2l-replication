@@ -43,8 +43,8 @@ from torch.utils.data import Dataset
 from torch_geometric.data import Data
 
 from features import (
-    base_node_features, build_edge_index_attr, build_node_matrix, fit_encoders,
-    pragma_value_to_ptype_numeric,
+    base_node_features, build_edge_index_attr, build_edge_index_attr_typed, build_node_matrix, fit_encoders,
+    pragma_value_to_ptype_numeric, TYPED_EDGE_DIM,
 )
 from graphs import kernel_names
 
@@ -114,23 +114,30 @@ class DesignPointRecord:
     raw_perf: float = None
 
 
-def build_graph_assets(graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False, structural_features=False):
+def build_graph_assets(
+    graphs_dir, kernels, encoders, graph_cache, with_pretrain_aux=False, structural_features=False,
+    typed_edges=False,
+):
     assets = {}
     for kernel in kernels:
         G, pragma_nodes = graph_cache[kernel]
         node_ids, node_index, static = base_node_features(G, encoders, structural_features=structural_features)
-        edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
         extra = {}
-        if with_pretrain_aux:
+        if with_pretrain_aux or typed_edges:
             sys.path.insert(0, os.path.join(os.path.dirname(__file__), "pretrain"))
             from programl_graph import find_natural_loops, label_loop_carried_edges, find_memory_alias_pairs
 
             loops = find_natural_loops(G)
-            extra = dict(
-                G=G, loops=loops,
-                lc_edges=label_loop_carried_edges(G, loops),
-                alias_pairs=find_memory_alias_pairs(G),
-            )
+            lc_edges = label_loop_carried_edges(G, loops)
+            alias_pairs = find_memory_alias_pairs(G)
+            if with_pretrain_aux:
+                extra = dict(G=G, loops=loops, lc_edges=lc_edges, alias_pairs=alias_pairs)
+
+        if typed_edges:
+            edge_index, edge_attr = build_edge_index_attr_typed(G, node_index, encoders, lc_edges, alias_pairs)
+        else:
+            edge_index, edge_attr = build_edge_index_attr(G, node_index, encoders)
+
         assets[kernel] = GraphAssets(
             kernel=kernel,
             node_ids=node_ids,
@@ -279,6 +286,7 @@ def fit_numeric_normalizer(records, graph_assets):
 def build_dataset(
     designs_dir, graphs_dir, task="regression", kernels=None, split_seed=SPLIT_SEED,
     encoders=None, with_pretrain_aux=False, structural_features=False, numeric_normalize=False,
+    typed_edges=False,
 ):
     """Returns (encoders, graph_assets, splits) where splits = {'train','val',
     'trans_test','ind_test'}, each a LazyDesignPointDataset.
@@ -307,7 +315,7 @@ def build_dataset(
     encoders = encoders or fitted_encoders
     graph_assets = build_graph_assets(
         graphs_dir, kernels, encoders, graph_cache,
-        with_pretrain_aux=with_pretrain_aux, structural_features=structural_features,
+        with_pretrain_aux=with_pretrain_aux, structural_features=structural_features, typed_edges=typed_edges,
     )
 
     train_kernels = [k for k in kernels if k not in IND_TEST_KERNELS]
