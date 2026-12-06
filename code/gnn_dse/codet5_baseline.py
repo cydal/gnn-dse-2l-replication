@@ -202,16 +202,41 @@ def evaluate(model, loader, device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument(
+        "--epochs", type=int, default=1000,
+        help="GUIDANCE.md 2026-12-13: a real budget, not a small fixed count -- "
+        "early stopping (--patience) on val loss is what actually ends training "
+        "now, matching the rest of this project's convention. This is just an "
+        "upper bound.",
+    )
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--weight_decay", type=float, default=0.01)
-    ap.add_argument("--patience", type=int, default=10)
+    ap.add_argument(
+        "--patience", type=int, default=15,
+        help="early-stopping patience in epochs with no val improvement -- the "
+        "actual training-budget bug fix (last round's fixed 50-epoch cap cut "
+        "training off before this ever had a chance to fire).",
+    )
+    ap.add_argument(
+        "--lr_schedule", choices=["plateau", "cosine"], default="plateau",
+        help="GUIDANCE.md 2026-12-13's fix: 'plateau' (default, preferred) = "
+        "ReduceLROnPlateau on val loss, self-adjusting instead of decaying to ~0 "
+        "on a guessed fixed horizon (last round's actual bug -- LR hit ~0 by "
+        "epoch 48/50 while train_loss was still declining). 'cosine' kept for "
+        "comparison only, now scaled to --epochs (the real upper bound, not a "
+        "short fixed count), so it no longer decays prematurely either.",
+    )
     ap.add_argument("--lr_warmup_frac", type=float, default=0.05)
+    ap.add_argument("--lr_plateau_patience", type=int, default=12)
+    ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
     ap.add_argument("--split_seed", type=int, default=SPLIT_SEED)
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--no_amp", action="store_true")
     ap.add_argument("--eval_adaptation", action="store_true")
+    ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--checkpoint_every", type=int, default=1)
+    ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -240,26 +265,53 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
-    from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
+    if args.lr_schedule == "plateau":
+        from torch.optim.lr_scheduler import ReduceLROnPlateau
 
-    warmup_epochs = max(1, int(args.lr_warmup_frac * args.epochs))
-    if warmup_epochs < args.epochs:
-        scheduler = SequentialLR(
-            opt,
-            schedulers=[
-                LinearLR(opt, start_factor=0.1, total_iters=warmup_epochs),
-                CosineAnnealingLR(opt, T_max=args.epochs - warmup_epochs),
-            ],
-            milestones=[warmup_epochs],
+        scheduler = ReduceLROnPlateau(opt, mode="min", patience=args.lr_plateau_patience, factor=args.lr_plateau_factor)
+        print(
+            f"LR schedule: plateau, lr={args.lr}, patience={args.lr_plateau_patience}, "
+            f"factor={args.lr_plateau_factor} (GUIDANCE.md 2026-12-13 fix: self-adjusting, "
+            f"doesn't decay to ~0 on a guessed horizon)"
         )
     else:
-        scheduler = CosineAnnealingLR(opt, T_max=args.epochs)
-    print(f"LR schedule: cosine, lr={args.lr}, warmup_epochs={warmup_epochs}/{args.epochs} "
-          f"(small LR + warmup+decay for the pretrained encoder, per GUIDANCE.md's note)")
+        from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
+
+        warmup_epochs = max(1, int(args.lr_warmup_frac * args.epochs))
+        if warmup_epochs < args.epochs:
+            scheduler = SequentialLR(
+                opt,
+                schedulers=[
+                    LinearLR(opt, start_factor=0.1, total_iters=warmup_epochs),
+                    CosineAnnealingLR(opt, T_max=args.epochs - warmup_epochs),
+                ],
+                milestones=[warmup_epochs],
+            )
+        else:
+            scheduler = CosineAnnealingLR(opt, T_max=args.epochs)
+        print(f"LR schedule: cosine, lr={args.lr}, warmup_epochs={warmup_epochs}/{args.epochs} "
+              f"(now scaled to the real --epochs upper bound, not a short fixed count)")
 
     best_val, best_state, best_val_epoch, epochs_no_improve = float("inf"), None, None, 0
+    start_epoch = 0
 
-    for epoch in range(args.epochs):
+    ckpt_tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
+    ckpt_path = args.checkpoint or os.path.join(
+        os.path.dirname(__file__), "..", "..", "cache", f"ckpt_codet5_seed{args.split_seed}{ckpt_tag_suffix}.pt",
+    )
+    if args.resume and os.path.exists(ckpt_path):
+        ckpt = torch.load(ckpt_path, map_location=device)
+        model.load_state_dict(ckpt["model_state"])
+        opt.load_state_dict(ckpt["opt_state"])
+        scaler.load_state_dict(ckpt["scaler_state"])
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+        best_val, best_state, best_val_epoch = ckpt["best_val"], ckpt["best_state"], ckpt["best_val_epoch"]
+        epochs_no_improve = ckpt["epochs_no_improve"]
+        start_epoch = ckpt["epoch"] + 1
+        torch.set_rng_state(ckpt["rng_state"].cpu())
+        print(f"resumed from {ckpt_path} at epoch {start_epoch} (best_val={best_val:.4f})")
+
+    for epoch in range(start_epoch, args.epochs):
         model.train()
         t0 = time.time()
         total_loss, n_batches = 0.0, 0
@@ -280,7 +332,10 @@ def main():
             f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_ALL_rmse={val_score:.4f} "
             f"lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)"
         )
-        scheduler.step()
+        if args.lr_schedule == "plateau":
+            scheduler.step(val_score)
+        else:
+            scheduler.step()
 
         if val_score < best_val:
             best_val = val_score
@@ -292,6 +347,19 @@ def main():
             if epochs_no_improve >= args.patience:
                 print(f"early stopping at epoch {epoch}")
                 break
+
+        if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
+            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+            torch.save(
+                {
+                    "epoch": epoch, "model_state": model.state_dict(), "opt_state": opt.state_dict(),
+                    "scaler_state": scaler.state_dict(), "scheduler_state": scheduler.state_dict(),
+                    "best_val": best_val, "best_state": best_state, "best_val_epoch": best_val_epoch,
+                    "epochs_no_improve": epochs_no_improve, "rng_state": torch.get_rng_state(),
+                },
+                ckpt_path,
+            )
+            print(f"checkpoint saved at epoch {epoch} -> {ckpt_path}")
 
     print(f"best_val={best_val:.4f} at epoch {best_val_epoch}")
     model.load_state_dict(best_state)
