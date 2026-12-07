@@ -7,12 +7,21 @@ repos/HARP/src/config.py, not guessed): `num_layers=6`,
 `gnn_layer_after_MLP=1` (so 6 conv_layers total: 5 used before the NPT
 step, 1 after), `D=64` hidden dim, `gnn_type='transformer'` (same
 TransformerConv we already use elsewhere), `jkn_mode='max'`,
-`dropout=0.1`, `activation='elu'`, `pragma_order='parallel_and_merge'`,
-`separate_T=False` (only P -- program -- pooling is used as the final
-graph embedding in this specific config; pragma info reaches P only
-indirectly, via the NPT-transformed pseudo-block embeddings' influence
-through message passing, not via a separately-pooled T embedding
-concatenated in).
+`dropout=0.1`, `activation='elu'`, `pragma_order='parallel_and_merge'`.
+
+**GUIDANCE.md 2026-12-17 correction**: the first pass here incorrectly
+set `separate_T=False` ("only P -- program -- pooling is used..."),
+but HARP's own default config for this exact branch actually also sets
+**`separate_T=True`** (a dedicated T-embedding pooling stream, over
+pragma nodes specifically -- `data.X_pragmanids`, type==3 -- NOT
+pseudo-block nodes, concatenated with P before the final MLP heads)
+and **`gae_T=True`** (an auxiliary graph-autoencoder loss: a small
+decoder reconstructs, in a `CosineEmbeddingLoss` sense, the design
+point's own raw pragma-value vector from the pooled T embedding --
+`repos/HARP/src/model.py`'s `decoder_T`/`gae_transform_T`/
+`cal_gae_loss`, replicated below). Both are now implemented and
+default-enabled, matching the paper's own config rather than our
+earlier incomplete subset.
 
 GlobalAttentionWithMask replicates `MyGlobalAttention` exactly
 (including its specific masking order: the attention gate is softmax-
@@ -35,6 +44,9 @@ from torch_geometric.utils import softmax, scatter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from model import MLP  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pragma_scope import PRAGMA_POINT_VECTOR_MAX_LEN  # noqa: E402
 
 D = 64
 NUM_LAYERS = 6  # FLAGS.num_layers
@@ -94,10 +106,15 @@ class NPT(nn.Module):
 
 
 class HARPNet(nn.Module):
-    def __init__(self, in_dim, edge_dim, targets, hidden=D, num_layers=NUM_LAYERS, dropout=DROPOUT):
+    def __init__(
+        self, in_dim, edge_dim, targets, hidden=D, num_layers=NUM_LAYERS, dropout=DROPOUT,
+        separate_T=True, gae_T=True,
+    ):
         super().__init__()
         self.targets = targets
         self.dropout = dropout
+        self.separate_T = separate_T
+        self.gae_T = gae_T
         self.conv_first = TransformerConv(in_dim, hidden, heads=1, edge_dim=edge_dim, dropout=dropout)
         total_conv_layers = num_layers - 1 + GNN_LAYER_AFTER_MLP  # 6 TransformerConv layers after conv_first
         self.num_conv_layers_before_npt = num_layers - 1  # 5 used before NPT
@@ -109,13 +126,24 @@ class HARPNet(nn.Module):
         self.npt = NPT(hidden=hidden)
         gate_nn = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
         self.glob_P = GlobalAttentionWithMask(gate_nn)
+        combined_dim = hidden
+        if separate_T:
+            gate_nn_T = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+            self.glob_T = GlobalAttentionWithMask(gate_nn_T)
+            combined_dim = hidden * 2
+        if gae_T:
+            assert separate_T, "HARP's own code asserts gae_T requires separate_T"
+            self.gae_transform_T = nn.Linear(PRAGMA_POINT_VECTOR_MAX_LEN, hidden // 8)
+            self.decoder_T = MLP(dims=[hidden, hidden // 2, hidden // 4, hidden // 8])
+            self.gae_loss_fn = nn.CosineEmbeddingLoss()
         hidden_channels = [hidden // 2, hidden // 4, hidden // 8] if hidden <= 64 else [
             hidden // 2, hidden // 4, hidden // 8, hidden // 16, hidden // 32,
         ]
-        mlp_dims = [hidden] + hidden_channels + [1]
+        mlp_dims = [combined_dim] + hidden_channels + [1]
         self.mlps = nn.ModuleDict({t: MLP(dims=mlp_dims) for t in targets})
+        self.last_gae_loss = None
 
-    def forward(self, x, edge_index, edge_attr, batch, context_mask, scope_mask, pragma_vec):
+    def forward(self, x, edge_index, edge_attr, batch, context_mask, scope_mask, pragma_vec, pragma_mask=None, pragmas=None):
         h = F.elu(self.conv_first(x, edge_index, edge_attr=edge_attr))
         layer_outs = [h]
         for i in range(self.num_conv_layers_before_npt):
@@ -129,6 +157,20 @@ class HARPNet(nn.Module):
             layer_outs.append(h)
 
         h = self.jkn(layer_outs)
-        g = self.glob_P(h, batch, mask=context_mask)
+        out_P = self.glob_P(h, batch, mask=context_mask)
+        out_T = None
+        if self.separate_T:
+            out_T = self.glob_T(h, batch, mask=pragma_mask)
+            g = torch.cat([out_P, out_T], dim=1)
+        else:
+            g = out_P
+
+        self.last_gae_loss = None
+        if self.gae_T:
+            encoded_g = self.gae_transform_T(pragmas)
+            decoded_out = self.decoder_T(out_T)
+            target = torch.ones(encoded_g.size(0), device=encoded_g.device)
+            self.last_gae_loss = self.gae_loss_fn(encoded_g, decoded_out, target)
+
         out = {t: self.mlps[t](g).squeeze(-1) for t in self.targets}
         return out

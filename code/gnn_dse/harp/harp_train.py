@@ -46,7 +46,10 @@ def get_device():
 
 def harp_forward_fn(model, batch, device):
     batch = batch.to(device)
-    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.context_mask, batch.scope_mask, batch.pragma_vec)
+    out = model(
+        batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.context_mask, batch.scope_mask,
+        batch.pragma_vec, pragma_mask=batch.pragma_mask, pragmas=batch.pragmas,
+    )
     return out, batch.y
 
 
@@ -85,6 +88,24 @@ def main():
     ap.add_argument("--lr_plateau_patience", type=int, default=12)
     ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
     ap.add_argument("--split_seed", type=int, default=123)
+    ap.add_argument(
+        "--hidden", type=int, default=None,
+        help="notes/GUIDANCE.md 2026-12-15 hyperparameter sweep: override harp_model.D "
+             "(64, HARP's own paper default) -- e.g. 128/256/512 to test whether 64 "
+             "underfits our dataset's scale relative to our 512-hidden baseline.",
+    )
+    ap.add_argument(
+        "--no_separate_T", action="store_true",
+        help="notes/GUIDANCE.md 2026-12-17: disable separate_T (and gae_T, which "
+             "requires it) -- off reproduces the earlier incomplete-subset HARP "
+             "replication; default (flag absent) matches HARP's own config.",
+    )
+    ap.add_argument(
+        "--no_gae_T", action="store_true",
+        help="disable just the gae_T auxiliary loss while keeping separate_T's "
+             "dedicated T-pooling stream -- an ablation of the two 2026-12-17 "
+             "additions independently.",
+    )
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--no_amp", action="store_true")
     ap.add_argument("--eval_adaptation", action="store_true")
@@ -104,7 +125,14 @@ def main():
     print(f"train={len(splits['train'])} val={len(splits['val'])} trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}")
     print(f"in_dim={in_dim} edge_dim={encoders.edge_dim}")
 
-    model = HARPNet(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS).to(device)
+    hidden_kwargs = {"hidden": args.hidden} if args.hidden is not None else {}
+    separate_T = not args.no_separate_T
+    gae_T = separate_T and not args.no_gae_T
+    model = HARPNet(
+        in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS,
+        separate_T=separate_T, gae_T=gae_T, **hidden_kwargs,
+    ).to(device)
+    print(f"separate_T={separate_T} gae_T={gae_T}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
@@ -167,6 +195,10 @@ def main():
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out, y = harp_forward_fn(model, batch, device)
                 loss = sum(F.mse_loss(out[t], y[:, i]) for i, t in enumerate(REGRESSION_TARGETS))
+                if model.last_gae_loss is not None:
+                    # HARP's own model.py: total_loss += torch.abs(gae_loss) -- the gae
+                    # reconstruction loss is added to the main QoR loss unscaled.
+                    loss = loss + torch.abs(model.last_gae_loss)
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
@@ -223,7 +255,10 @@ def main():
 
     if args.eval_adaptation:
         def model_factory():
-            return HARPNet(in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS).to(device)
+            return HARPNet(
+                in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS,
+                separate_T=separate_T, gae_T=gae_T, **hidden_kwargs,
+            ).to(device)
 
         print("=== running HLSyn few-shot adaptation protocol ===")
         adapt_results = run_adaptation_protocol(

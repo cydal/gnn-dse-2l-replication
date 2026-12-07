@@ -88,3 +88,33 @@ def compute_pseudo_block_nodes(G):
     """Returns the list of pseudo-block node ids in G (type==4,
     text=='pseudo_block')."""
     return [n for n, d in G.nodes(data=True) if d.get("text") == "pseudo_block"]
+
+
+# gae_T reconstruction target (GUIDANCE.md 2026-12-17): the raw per-design-
+# point pragma vector HARP's own data.py builds for data.pragmas (repos/
+# HARP/src/data.py lines ~385-403) -- NOT the same numeric mapping as
+# fill_pragma_vector/get_pragma_numeric above (that's the NPT per-pseudo-
+# block-node vector; this is a flat, whole-point vector used only as the
+# gae reconstruction target). HARP's own mapping here: flatten->100,
+# off->1, ''->50, else the int value as-is; sorted by pragma name; padded
+# with zeros to a dataset-wide max length (21 for our 37 kernels, matching
+# HARP's own reported default `init_pragma_dict = {'all': [1, 21]}`
+# exactly -- confirmed by computing the real max across our kernels).
+PRAGMA_POINT_VECTOR_MAX_LEN = 21
+
+
+def pragma_point_vector(point, max_len=PRAGMA_POINT_VECTOR_MAX_LEN):
+    values = []
+    for name, value in sorted(point.items()):
+        if isinstance(value, str):
+            if value.lower() == "flatten":
+                value = 100
+            elif value.lower() == "off":
+                value = 1
+            elif value.lower() == "":
+                value = 50
+            else:
+                raise ValueError(f"unexpected pragma string value: {value!r}")
+        values.append(float(value))
+    values.extend([0.0] * (max_len - len(values)))
+    return values

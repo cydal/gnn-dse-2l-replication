@@ -1,38 +1,48 @@
-"""Phase 1.5, Track A (GUIDANCE.md 2026-12-12): CodeT5 baseline
-reproduction on our official split -- the paper's own baseline table
-reports CodeT5 (pretrained transformer over raw source text, no graph)
-at Trans RMSE 0.5515, beating GNN-DSE-2L's 0.802 by ~31%. No pretraining
-objective of our own is involved here -- we're just using an existing,
-off-the-shelf pretrained checkpoint (Salesforce/codet5-base) the way the
-paper itself did, which GUIDANCE.md's 2026-12-12 entry explicitly
-clarifies is allowed (distinct from the closed self-supervised-CDFG-
-pretraining thread).
+"""Phase 1.5, Track A: **our own text-only CodeT5 variant** (NOT a
+reproduction of HLSyn's reported "CodeT5" baseline number, 0.5515 Trans
+-- relabeled per GUIDANCE.md 2026-12-16's decision after the 2026-12-06
+audit found that number actually comes from a CodeT5-chunk-embeddings +
+8-layer/512-dim TransformerConv+JKN GNN hybrid, not text-only CodeT5;
+see notes/STATUS.md 2026-12-06 for the full audit writeup. Replicating
+that hybrid was explicitly decided against -- GUIDANCE.md 2026-12-16:
+"we're not chasing HLSyn's own 2023 hybrid number... don't revisit this
+unless told otherwise.")
 
-**Deliberate simplification vs. HLSyn's own baseline code** (read
-directly from repos/HLSyn/baselines/src/data_src_code.py before writing
-this): their implementation operates on a ROSE-compiler-parsed AST
-representation (node types like 'SgPragmaDeclaration'), substituting
-each design point's pragma VALUE into the specific AST node's own
-`#pragma ...` text line, then tokenizing per-node. Reproducing that
-AST/ROSE machinery is a much larger undertaking than "feed source text
-through CodeT5" as literally described. This script instead substitutes
-pragma values directly into the plain `.c` source text (available in
-data/data/sources/) -- same underlying idea (the model sees a
-design-point-specific source string, not a generic one, so it CAN
-differentiate points of the same kernel), tokenized and fed through
-CodeT5's encoder directly, mean-pooled, regression heads on top. This is
-not a reproduction of their exact mechanism, just a faithful-in-spirit,
-much simpler one; flagging the difference explicitly rather than
-implying bit-for-bit replication.
+**Known limitations of this text-only variant** (stated plainly, not
+implied to be comparable to the paper's number): fixed-window chunking
+is not structure-aware (no AST/graph alignment of chunks to code
+regions), and mean-pooling across chunks dilutes localized pragma
+signal (a pragma substituted into one 64-token window is averaged in
+with every other window's embedding equally, rather than the model
+attending to it specifically).
 
-Substitution: each pragma placeholder appears in the source wrapped in
-curly braces, e.g. `auto{__TILE__L0}` -- confirmed unique and
+**Chunking (GUIDANCE.md 2026-12-16 fix for the truncation bug)**: the
+original version of this script truncated each kernel's pragma-
+substituted source to a single `max_length=256` window -- confirmed
+(2026-12-06 audit) that 36/37 kernels exceed this, and 23/37 have at
+least one pragma-substitution site silently dropped by truncation
+(`aes` loses ALL 5 of its pragma sites -- total information loss for
+every one of its design points). Fixed by tokenizing the *whole*
+substituted text into overlapping windows via HuggingFace's own
+tokenizer `stride`/`return_overflowing_tokens` mechanism (the standard
+sliding-window chunking API, used here as the concrete realization of
+HLSyn's own `chunk_offset` convention -- reusing their exact window/
+overlap sizes per GUIDANCE.md: `max_code_tokens_len=64`,
+`chunk_offset=16`), encoding every chunk with CodeT5, then mean-pooling
+within each chunk (over valid tokens) and across chunks (per sample) to
+get one program embedding. This keeps the model genuinely text-only (no
+GNN added, unlike HLSyn's actual hybrid) while eliminating the
+truncation/information-loss bug.
+
+Pragma substitution: each pragma placeholder appears in the source
+wrapped in curly braces, e.g. `auto{__TILE__L0}` -- confirmed unique and
 substring-safe between sibling placeholders (e.g. `{__PARA__L0}` is
 never a substring of `{__PARA__L0_0}`, because the closing brace
-disambiguates them), so no particular substitution order is needed,
-unlike HLSyn's own shortest-key-first convention (which exists because
-their code operates per-AST-node-text-line, not on the whole source at
-once).
+disambiguates them), so no particular substitution order is needed.
+Confirmed (2026-12-06 audit) this plain-text substitution method itself
+matches HLSyn's own CodeT5-path substitution exactly (their ROSE-AST
+substitution is a different code path, `data_repr='ast'`, not used by
+their CodeT5 baseline) -- not a source of the gap.
 
 Usage:
   python codet5_baseline.py --epochs 50 --split_seed 123 --eval_adaptation \
@@ -53,6 +63,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader, Subset
+from torch_geometric.utils import scatter
 
 sys.path.insert(0, os.path.dirname(__file__))
 from dataset import (
@@ -67,7 +78,11 @@ DATA_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "data", "data")
 DESIGNS_DIR = os.path.join(DATA_ROOT, "designs", "v18")
 SOURCES_DIR = os.path.join(DATA_ROOT, "sources")
 CODET5_MODEL_NAME = "Salesforce/codet5-base"
-MAX_CODE_TOKENS_LEN = 256  # matches HLSyn's own default for codet5 (config.py: max_code_tokens_len)
+# HLSyn's own windowing convention (config.py), reused as-is per GUIDANCE.md
+# 2026-12-16 -- the per-chunk pooling method (mean, not their `chunk_emb: cls`)
+# is the one deliberate departure, to stay genuinely text-only/simple.
+MAX_CODE_TOKENS_LEN = 64  # chunk window size
+CHUNK_OFFSET = 16  # overlap between consecutive windows (HF tokenizer `stride`)
 
 
 def get_device():
@@ -97,13 +112,37 @@ class TextDesignPointDataset(Dataset):
     of graph features. `records` are plain dataset.DesignPointRecord
     objects (reused directly -- kernel/point/y/raw_perf, no graph-specific
     fields), so eval_utils.run_adaptation_protocol's by_kernel grouping
-    (which only needs `.kernel`) works unchanged."""
+    (which only needs `.kernel`) works unchanged.
 
-    def __init__(self, records, source_texts, tokenizer, max_length=MAX_CODE_TOKENS_LEN):
+    Mostly-not-truncated: the whole pragma-substituted source is
+    tokenized into `ceil((len - overlap) / (window - overlap))`-many
+    overlapping windows via the tokenizer's own `stride`/
+    `return_overflowing_tokens` mechanism, so every pragma site is seen
+    by at least one chunk for the vast majority of kernels (fixes the
+    2026-12-06-audit-confirmed truncation bug). One practical cap
+    remains: `max_chunks` bounds the worst-case per-sample chunk count
+    (measured range across our 37 kernels: 8-95 chunks; `aes` alone
+    needs 95) -- without a cap, GPU memory for a single training batch
+    becomes a function of whichever kernel happens to land in it, which
+    repeatedly OOM'd in practice even at batch_size=4 once 3 other jobs
+    were sharing the GPU. `max_chunks=32` covers all but the longest
+    outlier kernels in full (`aes`=95 is the only one that gets
+    partially re-truncated at ~32*48+64=1600 tokens -- still a ~6x
+    improvement over the original 256-token window, not a full fix for
+    that one kernel specifically). This is a documented, deliberate
+    memory/coverage tradeoff, not a silent regression back to the
+    original bug."""
+
+    def __init__(
+        self, records, source_texts, tokenizer, max_length=MAX_CODE_TOKENS_LEN,
+        chunk_offset=CHUNK_OFFSET, max_chunks=32,
+    ):
         self.records = records
         self.source_texts = source_texts
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.chunk_offset = chunk_offset
+        self.max_chunks = max_chunks
 
     def __len__(self):
         return len(self.records)
@@ -112,18 +151,35 @@ class TextDesignPointDataset(Dataset):
         rec = self.records[idx]
         text = substitute_pragma_values(self.source_texts[rec.kernel], rec.point)
         enc = self.tokenizer(
-            text, truncation=True, max_length=self.max_length, padding="max_length", return_tensors="pt",
+            text, truncation=True, max_length=self.max_length, stride=self.chunk_offset,
+            return_overflowing_tokens=True, padding="max_length", return_tensors="pt",
         )
         return {
-            "input_ids": enc["input_ids"][0],
-            "attention_mask": enc["attention_mask"][0],
+            "chunk_input_ids": enc["input_ids"][: self.max_chunks],  # (num_chunks, max_length)
+            "chunk_attention_mask": enc["attention_mask"][: self.max_chunks],
             "y": rec.y[0],
         }
 
 
+def codet5_collate(batch):
+    chunk_ids = torch.cat([item["chunk_input_ids"] for item in batch], dim=0)
+    chunk_mask = torch.cat([item["chunk_attention_mask"] for item in batch], dim=0)
+    chunk_batch_idx = torch.cat([
+        torch.full((item["chunk_input_ids"].shape[0],), i, dtype=torch.long) for i, item in enumerate(batch)
+    ])
+    y = torch.stack([item["y"] for item in batch])
+    return {
+        "chunk_input_ids": chunk_ids, "chunk_attention_mask": chunk_mask,
+        "chunk_batch_idx": chunk_batch_idx, "num_samples": len(batch), "y": y,
+    }
+
+
 class CodeT5Regressor(nn.Module):
     """Pretrained CodeT5 encoder (fine-tuned end to end, not frozen) +
-    mean-pool over valid tokens + per-target MLP heads (same MLP
+    mean-pool over valid tokens within each chunk, then mean-pool across
+    a sample's chunks (GUIDANCE.md 2026-12-16: genuinely text-only, no
+    GNN added -- the one deliberate departure from HLSyn's own `chunk_emb:
+    cls`-then-GNN-hybrid pooling) + per-target MLP heads (same MLP
     architecture model.py's GNN_DSE_2L uses, just with hidden=768 -- the
     CodeT5-base encoder's own output dim -- instead of 512)."""
 
@@ -136,23 +192,25 @@ class CodeT5Regressor(nn.Module):
         hidden = self.encoder.config.d_model
         self.mlps = nn.ModuleDict({t: MLP(dims=[hidden, 256, 128, 64, 32, 16, 1]) for t in targets})
 
-    def forward(self, input_ids, attention_mask):
-        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
-        mask = attention_mask.unsqueeze(-1).float()
-        pooled = (out * mask).sum(1) / mask.sum(1).clamp(min=1e-6)
+    def forward(self, chunk_input_ids, chunk_attention_mask, chunk_batch_idx, num_samples):
+        out = self.encoder(input_ids=chunk_input_ids, attention_mask=chunk_attention_mask).last_hidden_state
+        mask = chunk_attention_mask.unsqueeze(-1).float()
+        chunk_pooled = (out * mask).sum(1) / mask.sum(1).clamp(min=1e-6)  # mean within each chunk
+        pooled = scatter(chunk_pooled, chunk_batch_idx, dim=0, dim_size=num_samples, reduce="mean")  # mean across chunks
         return {t: self.mlps[t](pooled).squeeze(-1) for t in self.targets}
 
 
 def codet5_forward_fn(model, batch, device):
-    input_ids = batch["input_ids"].to(device)
-    attention_mask = batch["attention_mask"].to(device)
+    chunk_input_ids = batch["chunk_input_ids"].to(device)
+    chunk_attention_mask = batch["chunk_attention_mask"].to(device)
+    chunk_batch_idx = batch["chunk_batch_idx"].to(device)
     y = batch["y"].to(device)
-    out = model(input_ids, attention_mask)
+    out = model(chunk_input_ids, chunk_attention_mask, chunk_batch_idx, batch["num_samples"])
     return out, y
 
 
 def codet5_make_loader(dataset_subset, batch_size, shuffle):
-    return DataLoader(dataset_subset, batch_size=batch_size, shuffle=shuffle)
+    return DataLoader(dataset_subset, batch_size=batch_size, shuffle=shuffle, collate_fn=codet5_collate)
 
 
 def build_text_splits(task="regression", split_seed=SPLIT_SEED):
@@ -230,6 +288,19 @@ def main():
     ap.add_argument("--lr_warmup_frac", type=float, default=0.05)
     ap.add_argument("--lr_plateau_patience", type=int, default=12)
     ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
+    ap.add_argument(
+        "--max_chunks", type=int, default=32,
+        help="per-sample chunk cap (bounds worst-case GPU memory -- see "
+             "TextDesignPointDataset's docstring; our 37 kernels need 8-95 "
+             "chunks, only `aes` exceeds 32).",
+    )
+    ap.add_argument(
+        "--adapt_micro_batch_size", type=int, default=4,
+        help="eval_utils.fine_tune's gradient-accumulation micro-batch size for "
+             "the few-shot adaptation step (ADAPTATION_NUM_DP=20 total per step) "
+             "-- bounds memory for the chunked variant without changing the "
+             "resulting gradient (see eval_utils.fine_tune's docstring).",
+    )
     ap.add_argument("--split_seed", type=int, default=SPLIT_SEED)
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--no_amp", action="store_true")
@@ -245,21 +316,25 @@ def main():
     use_amp = not args.no_amp and device.type == "cuda"
     print(f"device: {device}, amp: {use_amp}")
 
-    from transformers import RobertaTokenizer
+    from transformers import RobertaTokenizerFast
 
-    tokenizer = RobertaTokenizer.from_pretrained(CODET5_MODEL_NAME)
+    # fast tokenizer needed for multi-chunk return_overflowing_tokens --
+    # the slow RobertaTokenizer's legacy truncation API only returns the
+    # first window plus a flat `overflowing_tokens` list, not stacked
+    # chunks (confirmed empirically before picking this).
+    tokenizer = RobertaTokenizerFast.from_pretrained(CODET5_MODEL_NAME)
     source_texts, train_rec, val_rec, trans_test_rec, ind_test_rec = build_text_splits(split_seed=args.split_seed)
     print(f"train={len(train_rec)} val={len(val_rec)} trans_test={len(trans_test_rec)} ind_test={len(ind_test_rec)}")
 
-    train_ds = TextDesignPointDataset(train_rec, source_texts, tokenizer)
-    val_ds = TextDesignPointDataset(val_rec, source_texts, tokenizer)
-    trans_test_ds = TextDesignPointDataset(trans_test_rec, source_texts, tokenizer)
-    ind_test_ds = TextDesignPointDataset(ind_test_rec, source_texts, tokenizer)
+    train_ds = TextDesignPointDataset(train_rec, source_texts, tokenizer, max_chunks=args.max_chunks)
+    val_ds = TextDesignPointDataset(val_rec, source_texts, tokenizer, max_chunks=args.max_chunks)
+    trans_test_ds = TextDesignPointDataset(trans_test_rec, source_texts, tokenizer, max_chunks=args.max_chunks)
+    ind_test_ds = TextDesignPointDataset(ind_test_rec, source_texts, tokenizer, max_chunks=args.max_chunks)
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
-    trans_test_loader = DataLoader(trans_test_ds, batch_size=args.batch_size, shuffle=False)
-    ind_test_loader = DataLoader(ind_test_ds, batch_size=args.batch_size, shuffle=False)
+    train_loader = codet5_make_loader(train_ds, args.batch_size, True)
+    val_loader = codet5_make_loader(val_ds, args.batch_size, False)
+    trans_test_loader = codet5_make_loader(trans_test_ds, args.batch_size, False)
+    ind_test_loader = codet5_make_loader(ind_test_ds, args.batch_size, False)
 
     model = CodeT5Regressor(REGRESSION_TARGETS).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -388,8 +463,12 @@ def main():
         adapt_results = run_adaptation_protocol(
             model_factory, best_state, ind_test_ds, device, verbose=False,
             make_loader=codet5_make_loader, forward_fn=codet5_forward_fn,
+            micro_batch_size=args.adapt_micro_batch_size,
         )  # default lr/num_mini_epochs (1e-4, 10) -- same as the GNN variants, no CodeT5-specific
-          # override justified yet (the paper doesn't report an adapted CodeT5 number to match)
+          # override justified yet (the paper doesn't report an adapted CodeT5 number to match).
+          # micro_batch_size IS CodeT5-specific (eval_utils.py 2026-12-07 fix): the adaptation
+          # batch (20 samples x up to max_chunks chunks each, fp32, no autocast) OOM'd even
+          # running alone once chunking replaced the single-256-token-window version.
         print(f"before_adaptation macro: {adapt_results['before_adaptation_macro']:.4f}")
         print(f"after_adaptation macro: {adapt_results['after_adaptation_macro']:.4f}")
         results["adaptation"] = adapt_results

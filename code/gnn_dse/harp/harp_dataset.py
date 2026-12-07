@@ -50,6 +50,7 @@ from graphs import kernel_names, GRAPH_NAME_OVERRIDES  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pragma_scope import (  # noqa: E402
     compute_pseudo_block_nodes, find_pragma_node, fill_pragma_vector, PRAGMA_VECTOR_DIM,
+    pragma_point_vector,
 )
 
 import random
@@ -82,6 +83,7 @@ class HarpGraphAssets:
     edge_index: torch.Tensor
     edge_attr: torch.Tensor
     context_mask: torch.Tensor  # (N,) float, 1.0 for X_contextnids (P-pooling node set)
+    pragma_mask: torch.Tensor  # (N,) float, 1.0 for X_pragmanids (T-pooling node set, type==3) -- GUIDANCE.md 2026-12-17 separate_T
     scope_node_idxs: list  # [node_index[n] for n in pseudo-block nodes with >=1 pragma neighbor]
     G: object = None  # kept for lazy per-design-point fill_pragma_vector calls
 
@@ -98,6 +100,10 @@ def build_harp_graph_assets(kernels, encoders):
              for n in node_ids],
             dtype=np.float32,
         )
+        pragma_mask = np.array(
+            [1.0 if G.nodes[n].get("type") == 3 else 0.0 for n in node_ids],
+            dtype=np.float32,
+        )
 
         scope_node_idxs = [
             node_index[pn] for pn in compute_pseudo_block_nodes(G) if find_pragma_node(G, pn)
@@ -107,6 +113,7 @@ def build_harp_graph_assets(kernels, encoders):
             kernel=kernel, node_ids=node_ids, node_index=node_index,
             x=torch.from_numpy(static), edge_index=torch.from_numpy(edge_index),
             edge_attr=torch.from_numpy(edge_attr), context_mask=torch.from_numpy(context_mask),
+            pragma_mask=torch.from_numpy(pragma_mask),
             scope_node_idxs=scope_node_idxs, G=G,
         )
     return assets
@@ -135,8 +142,10 @@ class LazyHarpDataset(Dataset):
 
         data = Data(x=assets.x, edge_index=assets.edge_index, edge_attr=assets.edge_attr)
         data.context_mask = assets.context_mask
+        data.pragma_mask = assets.pragma_mask
         data.scope_mask = torch.from_numpy(scope_mask)
         data.pragma_vec = torch.from_numpy(pragma_vec)
+        data.pragmas = torch.tensor([pragma_point_vector(rec.point)], dtype=torch.float32)
         data.y = rec.y
         if rec.raw_perf is not None:
             data.raw_perf = torch.tensor([rec.raw_perf], dtype=torch.float32)

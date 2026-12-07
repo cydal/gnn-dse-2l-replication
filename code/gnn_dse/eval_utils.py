@@ -25,6 +25,7 @@ caller's prior behavior exactly, so none of them needed to change.
 """
 import copy
 import functools
+import gc
 import math
 import random
 
@@ -76,19 +77,34 @@ def eval_rmse(model, dataset_subset, device, batch_size=64, make_loader=default_
 def fine_tune(
     model_factory, model_state, dataset_subset, device, lr=ADAPT_LR, weight_decay=ADAPT_WEIGHT_DECAY,
     num_mini_epochs=NUM_MINI_EPOCHS, make_loader=default_make_loader, forward_fn=default_forward_fn,
+    micro_batch_size=None,
 ):
+    """`micro_batch_size` (default None = old behavior, one true full-batch
+    forward/backward per mini-epoch) splits each mini-epoch's full-batch
+    gradient step into gradient-accumulated micro-batches instead -- same
+    gradient (each micro-batch's mean loss is weighted by its fraction of
+    the full batch before summing, so the accumulated gradient matches the
+    true full-batch mean-loss gradient exactly), just bounded peak memory.
+    Added for CodeT5's chunked variant (codet5_baseline.py): its adaptation
+    batch (ADAPTATION_NUM_DP=20 samples x up to `max_chunks` chunks each)
+    OOM'd even running alone once chunking was added -- every other
+    (graph-based) caller is cheap enough this has never mattered, so the
+    default is unchanged."""
     model = model_factory()
     model.load_state_dict(copy.deepcopy(model_state))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    loader = make_loader(dataset_subset, len(dataset_subset), True)
+    total_n = len(dataset_subset)
+    batch_size = micro_batch_size or total_n
+    loader = make_loader(dataset_subset, batch_size, True)
     model.train()
     for epoch in range(num_mini_epochs):
+        opt.zero_grad()
         for batch in loader:
-            opt.zero_grad()
             out, y = forward_fn(model, batch, device)
-            loss = sum(F.mse_loss(out[t], y[:, i]) for i, t in enumerate(REGRESSION_TARGETS))
+            bsz = y.size(0)
+            loss = sum(F.mse_loss(out[t], y[:, i]) for i, t in enumerate(REGRESSION_TARGETS)) * (bsz / total_n)
             loss.backward()
-            opt.step()
+        opt.step()
     return model
 
 
@@ -96,6 +112,7 @@ def run_adaptation_protocol(
     model_factory, model_state, ind_dataset, device, verbose=True,
     make_loader=default_make_loader, forward_fn=default_forward_fn,
     lr=ADAPT_LR, weight_decay=ADAPT_WEIGHT_DECAY, num_mini_epochs=NUM_MINI_EPOCHS,
+    micro_batch_size=None,
 ):
     """Returns a results dict: {before_adaptation: {kernel: rmse}, after_adaptation:
     {kernel: [rmse x REPEAT_TIMES]}, before_adaptation_macro, after_adaptation_macro}."""
@@ -123,6 +140,10 @@ def run_adaptation_protocol(
         results["before_adaptation"][kernel] = before_all
         if verbose:
             print(f"  before_adaptation: ALL={before_all:.4f}")
+        del model
+        if device.type == "cuda":
+            gc.collect()
+            torch.cuda.empty_cache()
 
         after_vals = []
         for repeat in range(REPEAT_TIMES):
@@ -132,12 +153,15 @@ def run_adaptation_protocol(
             adapted_model = fine_tune(
                 model_factory, model_state, adapt_subset, device,
                 lr=lr, weight_decay=weight_decay, num_mini_epochs=num_mini_epochs,
-                make_loader=make_loader, forward_fn=forward_fn,
+                make_loader=make_loader, forward_fn=forward_fn, micro_batch_size=micro_batch_size,
             )
             after_all, _ = eval_rmse(adapted_model, holdout_subset, device, make_loader=make_loader, forward_fn=forward_fn)
             after_vals.append(after_all)
             if verbose:
                 print(f"  repeat {repeat}: after_adaptation ALL={after_all:.4f}")
+            del adapted_model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         results["after_adaptation"][kernel] = after_vals
 
     before_vals = list(results["before_adaptation"].values())
