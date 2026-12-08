@@ -73,6 +73,7 @@ from dataset import (
 from graphs import kernel_names, GRAPH_NAME_OVERRIDES
 from model import MLP
 from eval_utils import run_adaptation_protocol
+import wandb_utils
 
 DATA_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "data", "data")
 DESIGNS_DIR = os.path.join(DATA_ROOT, "designs", "v18")
@@ -303,6 +304,7 @@ def main():
     )
     ap.add_argument("--split_seed", type=int, default=SPLIT_SEED)
     ap.add_argument("--run_tag", default=None)
+    ap.add_argument("--no_wandb", action="store_true", help="disable wandb logging (2026-12-08: on by default)")
     ap.add_argument("--no_amp", action="store_true")
     ap.add_argument("--eval_adaptation", action="store_true")
     ap.add_argument("--checkpoint", default=None)
@@ -371,6 +373,12 @@ def main():
     start_epoch = 0
 
     ckpt_tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
+    wandb_run = wandb_utils.init_run(
+        project="chip-design-phase1-codet5",
+        name=f"codet5_seed{args.split_seed}{ckpt_tag_suffix}",
+        config=vars(args),
+        enabled=not args.no_wandb,
+    )
     ckpt_path = args.checkpoint or os.path.join(
         os.path.dirname(__file__), "..", "..", "cache", f"ckpt_codet5_seed{args.split_seed}{ckpt_tag_suffix}.pt",
     )
@@ -406,6 +414,11 @@ def main():
         print(
             f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_ALL_rmse={val_score:.4f} "
             f"lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)"
+        )
+        wandb_utils.log(
+            wandb_run,
+            {"train_loss": total_loss / n_batches, "val_ALL_rmse": val_score, "lr": opt.param_groups[0]["lr"]},
+            step=epoch,
         )
         if args.lr_schedule == "plateau":
             scheduler.step(val_score)
@@ -477,6 +490,13 @@ def main():
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"wrote {out_path}")
+
+    wandb_utils.log(wandb_run, {
+        "trans_test_ALL": trans_metrics["ALL"], "ind_test_ALL": ind_metrics["ALL"],
+        **({"before_adaptation_macro": results["adaptation"]["before_adaptation_macro"],
+            "after_adaptation_macro": results["adaptation"]["after_adaptation_macro"]} if args.eval_adaptation else {}),
+    })
+    wandb_utils.finish(wandb_run)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from torch_geometric.loader import DataLoader
 sys.path.insert(0, os.path.dirname(__file__))
 from dataset import REGRESSION_TARGETS, build_dataset, speedup_log2_to_perf
 from model import GNN_DSE_2L, HIDDEN
+import wandb_utils
 
 DATA_ROOT = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "data"
@@ -370,6 +371,7 @@ def main():
     ap.add_argument("--checkpoint", default=None, help="path to periodic checkpoint .pt file")
     ap.add_argument("--checkpoint_every", type=int, default=5)
     ap.add_argument("--resume", action="store_true", help="resume from --checkpoint if it exists")
+    ap.add_argument("--no_wandb", action="store_true", help="disable wandb logging (2026-12-08: on by default)")
     ap.add_argument(
         "--run_tag", default=None,
         help="appended to the saved best-model filename (best_model_{task}_seed{split_seed}"
@@ -766,6 +768,12 @@ def main():
         os.path.dirname(__file__), "..", "..", "cache",
         f"ckpt_{args.task}_seed{args.split_seed}{ckpt_tag_suffix}.pt",
     )
+    wandb_run = wandb_utils.init_run(
+        project="chip-design-phase1",
+        name=f"{args.task}_seed{args.split_seed}{ckpt_tag_suffix}",
+        config=vars(args),
+        enabled=not args.no_wandb,
+    )
     if args.resume and os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
         model.load_state_dict(ckpt["model_state"])
@@ -846,6 +854,12 @@ def main():
             )
 
         print(f"{msg} lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)")
+        wandb_log_metrics = {"train_loss": total_loss / n_batches, "lr": opt.param_groups[0]["lr"]}
+        if args.task == "regression":
+            wandb_log_metrics.update({"val_ALL_rmse": val_score, "ind_ALL_rmse": ind_score})
+        else:
+            wandb_log_metrics.update({"val_f1": val_metrics["f1"], "ind_f1": ind_metrics_epoch["f1"]})
+        wandb_utils.log(wandb_run, wandb_log_metrics, step=epoch)
 
         if scheduler is not None:
             if args.lr_schedule == "plateau":
@@ -928,6 +942,10 @@ def main():
         print(json.dumps(ind_metrics, indent=2))
 
         results[label] = {"epoch": sel_epoch, "trans_test": trans_metrics, "ind_test": ind_metrics}
+        wandb_utils.log(wandb_run, {
+            f"{label}/trans_test_ALL": trans_metrics["ALL"] if args.task == "regression" else trans_metrics["f1"],
+            f"{label}/ind_test_ALL": ind_metrics["ALL"] if args.task == "regression" else ind_metrics["f1"],
+        })
 
         if args.eval_adaptation and args.task == "regression" and label == "selected_by_val":
             from eval_utils import run_adaptation_protocol, default_forward_fn
@@ -958,6 +976,10 @@ def main():
             print(f"before_adaptation macro: {adapt_results['before_adaptation_macro']:.4f}")
             print(f"after_adaptation macro: {adapt_results['after_adaptation_macro']:.4f}")
             results[label]["adaptation"] = adapt_results
+            wandb_utils.log(wandb_run, {
+                f"{label}/before_adaptation_macro": adapt_results["before_adaptation_macro"],
+                f"{label}/after_adaptation_macro": adapt_results["after_adaptation_macro"],
+            })
 
     out_path = args.out or os.path.join(
         os.path.dirname(__file__), "..", "..", "notes", f"results_{args.task}.json"
@@ -966,6 +988,8 @@ def main():
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"wrote {out_path}")
+
+    wandb_utils.finish(wandb_run)
 
 
 if __name__ == "__main__":
