@@ -10,3 +10,4 @@ checkpoints/
 *.pt
 *.pth
 .DS_Store
+.orchestration-venv/
