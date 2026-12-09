@@ -1,0 +1,49 @@
+# Resume HARP seed789 (gae_T + separate_T, hidden=256) from its saved
+# epoch-59 checkpoint, to resolve the currently-inconclusive 2-of-3-seed
+# result in PROJECT_STATE.md ("Active / in-flight tracks"). First SkyPilot
+# task for this project -- no prior working YAML to crib from, so this was
+# built from first principles by reading harp_train.py's argparse/path
+# logic directly, not guessed.
+#
+# --no_wandb is deliberate: avoids needing to source WANDB_API_KEY on a
+# fresh worker. Results/logs are synced back to S3 directly instead, which
+# is what the standing rules actually need (Trans + after-adapt Ind macro
+# numbers), not a wandb dashboard.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -e
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+  cd repo
+  git clone https://github.com/UCLA-VAST/HARP.git repos/HARP
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt cache/
+
+run: |
+  set -e
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/harp
+  python harp_train.py \
+    --split_seed 789 --epochs 1000 --hidden 256 \
+    --run_tag harp_gaeT_hidden256 \
+    --eval_adaptation --resume --no_wandb \
+    --out ../../../notes/results_harp_seed789_gaeT_hidden256.json \
+    2>&1 | tee ../../../notes/train_harp_seed789_gaeT_hidden256_resume.log
+  cd ../../..
+  aws s3 cp cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt \
+    s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt
+  aws s3 cp notes/results_harp_seed789_gaeT_hidden256.json \
+    s3://chip-design-phase1-699027953666/notes/results_harp_seed789_gaeT_hidden256.json
+  aws s3 cp notes/train_harp_seed789_gaeT_hidden256_resume.log \
+    s3://chip-design-phase1-699027953666/notes/train_harp_seed789_gaeT_hidden256_resume.log
