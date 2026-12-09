@@ -176,6 +176,7 @@ def main():
     ind_test_loader = harp_make_loader(splits["ind_test"], args.batch_size, False)
 
     best_val, best_state, best_val_epoch, epochs_no_improve = float("inf"), None, None, 0
+    best_ind, best_ind_state, best_ind_epoch = float("inf"), None, None
     start_epoch = 0
 
     ckpt_path = args.checkpoint or os.path.join(
@@ -189,6 +190,9 @@ def main():
         if scheduler is not None and ckpt.get("scheduler_state") is not None:
             scheduler.load_state_dict(ckpt["scheduler_state"])
         best_val, best_state, best_val_epoch = ckpt["best_val"], ckpt["best_state"], ckpt["best_val_epoch"]
+        best_ind = ckpt.get("best_ind", float("inf"))
+        best_ind_state = ckpt.get("best_ind_state")
+        best_ind_epoch = ckpt.get("best_ind_epoch")
         epochs_no_improve = ckpt["epochs_no_improve"]
         start_epoch = ckpt["epoch"] + 1
         torch.set_rng_state(ckpt["rng_state"].cpu())
@@ -215,11 +219,16 @@ def main():
 
         val_metrics = evaluate(model, val_loader, device)
         val_score = val_metrics["ALL"]
+        ind_metrics_epoch = evaluate(model, ind_test_loader, device)
+        ind_score = ind_metrics_epoch["ALL"]
         print(f"epoch {epoch} train_loss={total_loss / n_batches:.4f} val_ALL_rmse={val_score:.4f} "
-              f"lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)")
+              f"ind_ALL_rmse={ind_score:.4f} lr={opt.param_groups[0]['lr']:.2e} ({time.time() - t0:.1f}s)")
         wandb_utils.log(
             wandb_run,
-            {"train_loss": total_loss / n_batches, "val_ALL_rmse": val_score, "lr": opt.param_groups[0]["lr"]},
+            {
+                "train_loss": total_loss / n_batches, "val_ALL_rmse": val_score,
+                "ind_ALL_rmse": ind_score, "lr": opt.param_groups[0]["lr"],
+            },
             step=epoch,
         )
 
@@ -228,6 +237,12 @@ def main():
                 scheduler.step(val_score)
             else:
                 scheduler.step()
+
+        improved_ind = ind_score < best_ind
+        if improved_ind:
+            best_ind = ind_score
+            best_ind_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_ind_epoch = epoch
 
         if val_score < best_val:
             best_val = val_score
@@ -248,6 +263,7 @@ def main():
                     "scaler_state": scaler.state_dict(),
                     "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
                     "best_val": best_val, "best_state": best_state, "best_val_epoch": best_val_epoch,
+                    "best_ind": best_ind, "best_ind_state": best_ind_state, "best_ind_epoch": best_ind_epoch,
                     "epochs_no_improve": epochs_no_improve, "rng_state": torch.get_rng_state(),
                 },
                 ckpt_path,
