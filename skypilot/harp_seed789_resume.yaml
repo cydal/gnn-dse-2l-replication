@@ -1,9 +1,25 @@
-# Resume HARP seed789 (gae_T + separate_T, hidden=256) from its saved
-# epoch-59 checkpoint, to resolve the currently-inconclusive 2-of-3-seed
-# result in PROJECT_STATE.md ("Active / in-flight tracks"). First SkyPilot
-# task for this project -- no prior working YAML to crib from, so this was
-# built from first principles by reading harp_train.py's argparse/path
-# logic directly, not guessed.
+# HARP seed789 (gae_T + separate_T, hidden=256), restarted from epoch 0.
+#
+# 2026-12-09 incident: this job was originally a --resume of a saved
+# epoch-59 checkpoint. The periodic S3 sync added to protect against spot
+# preemption raced with torch.save()'s non-atomic write and uploaded a
+# torn (EOFError-on-load) checkpoint; S3 versioning was not enabled on the
+# bucket, so that progress is unrecoverable. Root cause fixed at the
+# source: all three training scripts (train.py, codet5_baseline.py,
+# harp_train.py) now checkpoint via checkpoint_utils.atomic_save()
+# (write-to-temp + os.replace), so a reader can only ever see a fully-old
+# or fully-new file, never a partial one. --resume and the checkpoint
+# download are removed from this run -- the corrupted S3 object
+# (ckpt_harp_seed789_harp_gaeT_hidden256.pt) was deliberately left in
+# place (deletion blocked by the coordinating session's own destructive-
+# action guard) and is simply not referenced by this job; it will be
+# overwritten cleanly by this run's first atomic checkpoint.
+#
+# Also added `set -o pipefail`: the original failure was reported as a
+# confusing late error (a missing results.json) rather than the real
+# EOFError, because `python ... | tee ...` under plain `set -e` only
+# checks tee's exit code. pipefail makes the script fail at the real
+# point of failure from now on.
 #
 # --no_wandb is deliberate: avoids needing to source WANDB_API_KEY on a
 # fresh worker. Results/logs are synced back to S3 directly instead, which
@@ -16,7 +32,7 @@ resources:
   disk_size: 100
 
 setup: |
-  set -e
+  set -euo pipefail
   sudo apt-get update -y && sudo apt-get install -y git awscli
   git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
   cd repo
@@ -27,21 +43,18 @@ setup: |
   pip install -r code/requirements.txt
   mkdir -p data/data cache notes
   aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
-  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt cache/
 
 run: |
-  set -e
+  set -euo pipefail
   cd repo
   source venv/bin/activate
   cd code/gnn_dse/harp
 
-  # Standing requirement (2026-12-09, added after this exact job was caught
-  # mid-run with no periodic sync): spot instances can be preempted at any
-  # time with ~2 min notice. Local-disk-only checkpoints are not safe for a
-  # run that takes hours. Sync every 3 min in the background for the
-  # duration of training; kill it once training exits. Every future
-  # SkyPilot YAML for this project should include an equivalent loop --
-  # don't rely on a final end-of-run sync alone.
+  # Standing requirement (2026-12-09): spot instances can be preempted at
+  # any time with ~2 min notice. Sync every 3 min in the background for
+  # the duration of training; kill it once training exits. Safe now that
+  # harp_train.py's checkpointing is atomic (see header comment above) --
+  # this loop can only ever read a complete file.
   ( while true; do
       sleep 180
       aws s3 cp ../../../cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt \
@@ -52,7 +65,7 @@ run: |
   python harp_train.py \
     --split_seed 789 --epochs 1000 --hidden 256 \
     --run_tag harp_gaeT_hidden256 \
-    --eval_adaptation --resume --no_wandb \
+    --eval_adaptation --no_wandb \
     --out ../../../notes/results_harp_seed789_gaeT_hidden256.json \
     2>&1 | tee ../../../notes/train_harp_seed789_gaeT_hidden256_resume.log
 

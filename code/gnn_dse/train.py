@@ -18,6 +18,7 @@ print = functools.partial(print, flush=True)
 
 import torch
 import torch.nn as nn
+from checkpoint_utils import atomic_save
 import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
 
@@ -889,8 +890,7 @@ def main():
                 break
 
         if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
-            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-            torch.save(
+            atomic_save(
                 {
                     "epoch": epoch,
                     "model_state": model.state_dict(),
@@ -926,7 +926,7 @@ def main():
             os.path.dirname(__file__), "..", "..", "notes",
             f"best_model_{args.task}_seed{args.split_seed}{tag_suffix}_{label}.pt",
         )
-        torch.save({"model_state": state, "epoch": sel_epoch, "args": vars(args)}, best_model_path)
+        atomic_save({"model_state": state, "epoch": sel_epoch, "args": vars(args)}, best_model_path)
         print(f"saved {label} model (epoch {sel_epoch}) -> {best_model_path}")
 
         if args.task == "regression":

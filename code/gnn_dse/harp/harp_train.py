@@ -39,6 +39,7 @@ sys.path.insert(0, GNN_DSE_DIR)
 from dataset import REGRESSION_TARGETS  # noqa: E402
 from eval_utils import run_adaptation_protocol  # noqa: E402
 import wandb_utils  # noqa: E402
+from checkpoint_utils import atomic_save  # noqa: E402
 
 
 def get_device():
@@ -256,8 +257,7 @@ def main():
                 break
 
         if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
-            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-            torch.save(
+            atomic_save(
                 {
                     "epoch": epoch, "model_state": model.state_dict(), "opt_state": opt.state_dict(),
                     "scaler_state": scaler.state_dict(),

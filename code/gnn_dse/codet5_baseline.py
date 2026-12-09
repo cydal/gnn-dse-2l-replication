@@ -61,6 +61,7 @@ print = functools.partial(print, flush=True)
 
 import torch
 import torch.nn as nn
+from checkpoint_utils import atomic_save
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader, Subset
 from torch_geometric.utils import scatter
@@ -452,8 +453,7 @@ def main():
                 break
 
         if (epoch + 1) % args.checkpoint_every == 0 or epoch == args.epochs - 1:
-            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-            torch.save(
+            atomic_save(
                 {
                     "epoch": epoch, "model_state": model.state_dict(), "opt_state": opt.state_dict(),
                     "scaler_state": scaler.state_dict(), "scheduler_state": scheduler.state_dict(),
@@ -472,7 +472,7 @@ def main():
     best_model_path = os.path.join(
         os.path.dirname(__file__), "..", "..", "notes", f"best_model_codet5_seed{args.split_seed}{tag_suffix}.pt",
     )
-    torch.save({"model_state": best_state, "epoch": best_val_epoch, "args": vars(args)}, best_model_path)
+    atomic_save({"model_state": best_state, "epoch": best_val_epoch, "args": vars(args)}, best_model_path)
     print(f"saved model -> {best_model_path}")
 
     trans_metrics = evaluate(model, trans_test_loader, device)
