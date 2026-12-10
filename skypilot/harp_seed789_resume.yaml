@@ -1,24 +1,38 @@
-# HARP seed789 (gae_T + separate_T, hidden=256), restarted from epoch 0.
+# HARP seed789 (gae_T + separate_T, hidden=256).
 #
-# 2026-12-09 incident: this job was originally a --resume of a saved
-# epoch-59 checkpoint. The periodic S3 sync added to protect against spot
-# preemption raced with torch.save()'s non-atomic write and uploaded a
-# torn (EOFError-on-load) checkpoint; S3 versioning was not enabled on the
-# bucket, so that progress is unrecoverable. Root cause fixed at the
-# source: all three training scripts (train.py, codet5_baseline.py,
-# harp_train.py) now checkpoint via checkpoint_utils.atomic_save()
-# (write-to-temp + os.replace), so a reader can only ever see a fully-old
-# or fully-new file, never a partial one. --resume and the checkpoint
-# download are removed from this run -- the corrupted S3 object
-# (ckpt_harp_seed789_harp_gaeT_hidden256.pt) was deliberately left in
-# place (deletion blocked by the coordinating session's own destructive-
-# action guard) and is simply not referenced by this job; it will be
-# overwritten cleanly by this run's first atomic checkpoint.
+# History (read before changing --resume / the setup download again):
+# - 2026-12-09: originally a --resume of a saved epoch-59 checkpoint. The
+#   periodic S3 sync added to protect against spot preemption raced with
+#   torch.save()'s non-atomic write and uploaded a torn (EOFError-on-load)
+#   checkpoint; S3 versioning was not enabled, so that progress was
+#   unrecoverable. Root cause fixed at the source: all three training
+#   scripts (train.py, codet5_baseline.py, harp_train.py) now checkpoint
+#   via checkpoint_utils.atomic_save() (write-to-temp + os.replace) -- a
+#   reader can only ever see a fully-old or fully-new file, never a
+#   partial one. --resume and the checkpoint download were removed and
+#   this run restarted from epoch 0 on a now-clean checkpoint.
+# - 2026-12-10: that fresh run trained cleanly to epoch 44+ with a good
+#   checkpoint syncing correctly, then got preempted. A manual SSH restart
+#   (done because `sky launch` was hitting broad spot-capacity shortages)
+#   mirrored this file's command -- which still had no --resume -- so it
+#   silently restarted from epoch 0 again, discarding real progress for a
+#   reason that had nothing to do with corruption this time. --resume and
+#   the checkpoint download are back, now that there's a valid checkpoint
+#   worth resuming from. If this is ever used to launch a brand-new seed/
+#   run_tag with no checkpoint yet, the `|| true` on the download makes
+#   that safe (resume just won't trigger, matching harp_train.py's own
+#   `if args.resume and os.path.exists(ckpt_path)` guard).
+# - For a manual restart when `sky launch` can't get spot capacity but the
+#   cluster is already up, prefer `sky exec harp-seed789-resume
+#   skypilot/harp_seed789_resume.yaml` over a raw SSH command -- it runs
+#   this exact `run:` block (sync loop, --resume, everything) under normal
+#   SkyPilot job tracking, instead of needing the flags reconstructed by
+#   hand.
 #
-# Also added `set -o pipefail`: the original failure was reported as a
-# confusing late error (a missing results.json) rather than the real
-# EOFError, because `python ... | tee ...` under plain `set -e` only
-# checks tee's exit code. pipefail makes the script fail at the real
+# Also added `set -o pipefail`: the original corruption failure was
+# reported as a confusing late error (a missing results.json) rather than
+# the real EOFError, because `python ... | tee ...` under plain `set -e`
+# only checks tee's exit code. pipefail makes the script fail at the real
 # point of failure from now on.
 #
 # --no_wandb is deliberate: avoids needing to source WANDB_API_KEY on a
@@ -43,6 +57,7 @@ setup: |
   pip install -r code/requirements.txt
   mkdir -p data/data cache notes
   aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt cache/ || true
 
 run: |
   set -euo pipefail
@@ -65,7 +80,7 @@ run: |
   python harp_train.py \
     --split_seed 789 --epochs 1000 --hidden 256 \
     --run_tag harp_gaeT_hidden256 \
-    --eval_adaptation --no_wandb \
+    --eval_adaptation --resume --no_wandb \
     --out ../../../notes/results_harp_seed789_gaeT_hidden256.json \
     2>&1 | tee ../../../notes/train_harp_seed789_gaeT_hidden256_resume.log
 
