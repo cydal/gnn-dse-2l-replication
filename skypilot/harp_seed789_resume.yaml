@@ -1,39 +1,31 @@
 # HARP seed789 (gae_T + separate_T, hidden=256).
 #
-# History (read before changing --resume / the setup download again):
-# - 2026-12-09: originally a --resume of a saved epoch-59 checkpoint. The
-#   periodic S3 sync added to protect against spot preemption raced with
-#   torch.save()'s non-atomic write and uploaded a torn (EOFError-on-load)
-#   checkpoint; S3 versioning was not enabled, so that progress was
-#   unrecoverable. Root cause fixed at the source: all three training
-#   scripts (train.py, codet5_baseline.py, harp_train.py) now checkpoint
-#   via checkpoint_utils.atomic_save() (write-to-temp + os.replace) -- a
-#   reader can only ever see a fully-old or fully-new file, never a
-#   partial one. --resume and the checkpoint download were removed and
-#   this run restarted from epoch 0 on a now-clean checkpoint.
-# - 2026-12-10: that fresh run trained cleanly to epoch 44+ with a good
-#   checkpoint syncing correctly, then got preempted. A manual SSH restart
-#   (done because `sky launch` was hitting broad spot-capacity shortages)
-#   mirrored this file's command -- which still had no --resume -- so it
-#   silently restarted from epoch 0 again, discarding real progress for a
-#   reason that had nothing to do with corruption this time. --resume and
-#   the checkpoint download are back, now that there's a valid checkpoint
-#   worth resuming from. If this is ever used to launch a brand-new seed/
-#   run_tag with no checkpoint yet, the `|| true` on the download makes
-#   that safe (resume just won't trigger, matching harp_train.py's own
-#   `if args.resume and os.path.exists(ckpt_path)` guard).
-# - For a manual restart when `sky launch` can't get spot capacity but the
-#   cluster is already up, prefer `sky exec harp-seed789-resume
-#   skypilot/harp_seed789_resume.yaml` over a raw SSH command -- it runs
-#   this exact `run:` block (sync loop, --resume, everything) under normal
-#   SkyPilot job tracking, instead of needing the flags reconstructed by
-#   hand.
+# Resuming is now fully automatic, no flag -- running this exact same
+# command always resumes from cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt
+# if a valid checkpoint exists there (local disk, from setup's download),
+# and starts fresh from epoch 0 if it doesn't exist or fails to load.
+# harp_train.py's own resume logic handles this (try/except around the
+# checkpoint load; --resume as a flag is deprecated/no-op, kept only so
+# old invocations with it still parse). This replaces an opt-in --resume
+# flag that caused three separate incidents on 2026-12-09/10: a periodic-
+# sync/torch.save() race corrupting a checkpoint (fixed separately via
+# checkpoint_utils.atomic_save() -- write-to-temp + os.replace, so a
+# reader can never observe a partial file), and twice a manual restart
+# (needed because `sky launch` was hitting spot-capacity shortages)
+# silently discarding real progress because the hand-run command omitted
+# the flag. Making resume unconditional removes that whole failure mode:
+# there is no longer a "right flag to remember."
 #
-# Also added `set -o pipefail`: the original corruption failure was
-# reported as a confusing late error (a missing results.json) rather than
-# the real EOFError, because `python ... | tee ...` under plain `set -e`
-# only checks tee's exit code. pipefail makes the script fail at the real
-# point of failure from now on.
+# For a manual restart when `sky launch` can't get spot capacity but the
+# cluster is already up, prefer `sky exec harp-seed789-resume
+# skypilot/harp_seed789_resume.yaml` over a raw SSH command -- it runs
+# this exact `run:` block (sync loop included) under normal SkyPilot job
+# tracking, instead of needing the command reconstructed by hand.
+#
+# `set -o pipefail`: a crash under plain `set -e` with `python ... | tee
+# ...` only checks tee's exit code, so a real training-script failure can
+# get masked behind a confusing, unrelated later error. pipefail makes
+# the script fail at the real point of failure.
 #
 # --no_wandb is deliberate: avoids needing to source WANDB_API_KEY on a
 # fresh worker. Results/logs are synced back to S3 directly instead, which
@@ -80,7 +72,7 @@ run: |
   python harp_train.py \
     --split_seed 789 --epochs 1000 --hidden 256 \
     --run_tag harp_gaeT_hidden256 \
-    --eval_adaptation --resume --no_wandb \
+    --eval_adaptation --no_wandb \
     --out ../../../notes/results_harp_seed789_gaeT_hidden256.json \
     2>&1 | tee ../../../notes/train_harp_seed789_gaeT_hidden256_resume.log
 

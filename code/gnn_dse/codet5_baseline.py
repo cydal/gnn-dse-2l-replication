@@ -310,7 +310,7 @@ def main():
     ap.add_argument("--eval_adaptation", action="store_true")
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--checkpoint_every", type=int, default=1)
-    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="deprecated, no-op: resuming is now automatic whenever a checkpoint exists")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -384,20 +384,26 @@ def main():
     ckpt_path = args.checkpoint or os.path.join(
         os.path.dirname(__file__), "..", "..", "cache", f"ckpt_codet5_seed{args.split_seed}{ckpt_tag_suffix}.pt",
     )
-    if args.resume and os.path.exists(ckpt_path):
-        ckpt = torch.load(ckpt_path, map_location=device)
-        model.load_state_dict(ckpt["model_state"])
-        opt.load_state_dict(ckpt["opt_state"])
-        scaler.load_state_dict(ckpt["scaler_state"])
-        scheduler.load_state_dict(ckpt["scheduler_state"])
-        best_val, best_state, best_val_epoch = ckpt["best_val"], ckpt["best_state"], ckpt["best_val_epoch"]
-        best_ind = ckpt.get("best_ind", float("inf"))
-        best_ind_state = ckpt.get("best_ind_state")
-        best_ind_epoch = ckpt.get("best_ind_epoch")
-        epochs_no_improve = ckpt["epochs_no_improve"]
-        start_epoch = ckpt["epoch"] + 1
-        torch.set_rng_state(ckpt["rng_state"].cpu())
-        print(f"resumed from {ckpt_path} at epoch {start_epoch} (best_val={best_val:.4f})")
+    # Auto-resume (2026-12-10 standing rule): no flag needed -- see
+    # harp_train.py's identical block for the incident history. Falls back
+    # to a fresh start if the checkpoint exists but fails to load.
+    if os.path.exists(ckpt_path):
+        try:
+            ckpt = torch.load(ckpt_path, map_location=device)
+            model.load_state_dict(ckpt["model_state"])
+            opt.load_state_dict(ckpt["opt_state"])
+            scaler.load_state_dict(ckpt["scaler_state"])
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+            best_val, best_state, best_val_epoch = ckpt["best_val"], ckpt["best_state"], ckpt["best_val_epoch"]
+            best_ind = ckpt.get("best_ind", float("inf"))
+            best_ind_state = ckpt.get("best_ind_state")
+            best_ind_epoch = ckpt.get("best_ind_epoch")
+            epochs_no_improve = ckpt["epochs_no_improve"]
+            start_epoch = ckpt["epoch"] + 1
+            torch.set_rng_state(ckpt["rng_state"].cpu())
+            print(f"resumed from {ckpt_path} at epoch {start_epoch} (best_val={best_val:.4f})")
+        except Exception as e:
+            print(f"WARNING: checkpoint at {ckpt_path} exists but failed to load ({e!r}) -- starting fresh from epoch 0")
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
