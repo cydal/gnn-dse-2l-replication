@@ -51,6 +51,7 @@ def harp_forward_fn(model, batch, device):
     out = model(
         batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.context_mask, batch.scope_mask,
         batch.pragma_vec, pragma_mask=batch.pragma_mask, pragmas=batch.pragmas, block_mask=batch.block_mask,
+        x_struct=getattr(batch, "x_struct", None),  # only present when --ii_estimate was used to build the dataset
     )
     return out, batch.y
 
@@ -123,6 +124,13 @@ def main():
              "per-expert routed weight) -- small, this is a regularizer, not "
              "the main objective.",
     )
+    ap.add_argument(
+        "--ii_estimate", action="store_true",
+        help="combined-approaches-run-spec.md: port of dataset.py's "
+             "GNN_DSE_2L_DecoupledStruct's II-estimate decoupled-projection "
+             "feature onto HARP. Off by default -- opt-in, doesn't change "
+             "already-confirmed baseline HARP behavior.",
+    )
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--no_wandb", action="store_true", help="disable wandb logging (2026-12-08: on by default)")
     ap.add_argument("--no_amp", action="store_true")
@@ -138,7 +146,7 @@ def main():
     use_amp = not args.no_amp and device.type == "cuda"
     print(f"device: {device}, amp: {use_amp}")
 
-    encoders, graph_assets, splits = build_harp_dataset(split_seed=args.split_seed)
+    encoders, graph_assets, splits = build_harp_dataset(split_seed=args.split_seed, ii_estimate=args.ii_estimate)
     in_dim = next(iter(graph_assets.values())).x.shape[1]
     print(f"train={len(splits['train'])} val={len(splits['val'])} trans_test={len(splits['trans_test'])} ind_test={len(splits['ind_test'])}")
     print(f"in_dim={in_dim} edge_dim={encoders.edge_dim}")
@@ -149,9 +157,9 @@ def main():
     model = HARPNet(
         in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS,
         separate_T=separate_T, gae_T=gae_T, block_moe=args.block_moe,
-        block_moe_num_experts=args.block_moe_num_experts, **hidden_kwargs,
+        block_moe_num_experts=args.block_moe_num_experts, ii_estimate=args.ii_estimate, **hidden_kwargs,
     ).to(device)
-    print(f"separate_T={separate_T} gae_T={gae_T} block_moe={args.block_moe}")
+    print(f"separate_T={separate_T} gae_T={gae_T} block_moe={args.block_moe} ii_estimate={args.ii_estimate}")
     tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
     wandb_run = wandb_utils.init_run(
         project="chip-design-phase1-harp",

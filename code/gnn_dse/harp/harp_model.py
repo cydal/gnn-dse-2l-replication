@@ -142,6 +142,7 @@ class HARPNet(nn.Module):
     def __init__(
         self, in_dim, edge_dim, targets, hidden=D, num_layers=NUM_LAYERS, dropout=DROPOUT,
         separate_T=True, gae_T=True, block_moe=False, block_moe_num_experts=4,
+        ii_estimate=False, struct_dim=1,
     ):
         super().__init__()
         self.targets = targets
@@ -149,7 +150,14 @@ class HARPNet(nn.Module):
         self.separate_T = separate_T
         self.gae_T = gae_T
         self.block_moe = block_moe
+        self.ii_estimate = ii_estimate
         self.conv_first = TransformerConv(in_dim, hidden, heads=1, edge_dim=edge_dim, dropout=dropout)
+        if ii_estimate:
+            # combined-approaches-run-spec.md: same GPS/Graphormer decoupled-projection
+            # pattern as dataset.py's GNN_DSE_2L_DecoupledStruct -- struct_dim=1 (II-estimate)
+            # projected through its own small MLP into `hidden`, then ADDED to the node
+            # embedding right after conv_first's projection (once, not re-added per layer).
+            self.struct_proj = nn.Sequential(nn.Linear(struct_dim, hidden), nn.ReLU(), nn.Linear(hidden, hidden))
         total_conv_layers = num_layers - 1 + GNN_LAYER_AFTER_MLP  # 6 TransformerConv layers after conv_first
         self.num_conv_layers_before_npt = num_layers - 1  # 5 used before NPT
         self.conv_layers = nn.ModuleList(
@@ -185,9 +193,11 @@ class HARPNet(nn.Module):
 
     def forward(
         self, x, edge_index, edge_attr, batch, context_mask, scope_mask, pragma_vec,
-        pragma_mask=None, pragmas=None, block_mask=None,
+        pragma_mask=None, pragmas=None, block_mask=None, x_struct=None,
     ):
         h = F.elu(self.conv_first(x, edge_index, edge_attr=edge_attr))
+        if self.ii_estimate:
+            h = h + self.struct_proj(x_struct)
         layer_outs = [h]
         for i in range(self.num_conv_layers_before_npt):
             h = F.elu(self.conv_layers[i](h, edge_index, edge_attr=edge_attr))
