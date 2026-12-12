@@ -38,7 +38,7 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **Purpose**: HARP (gae_T + separate_T, hidden=256) seed789, the 3rd seed of the multi-seed HARP confirmation.
 - **Status as of 2026-12-12**: **SUCCEEDED** (job 1, epoch 456, early-stopped). Results at `s3://.../notes/results_harp_seed789_gaeT_hidden256.json`. Final checkpoint at `s3://.../cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt`.
 - **History**: preempted twice during training (2026-12-09 corruption incident, 2026-12-10 lost-progress incident — see commit messages `1fb5cd5`, `c94cce2`, `08faad2` for root causes and fixes). Both root causes are now fixed at the source (atomic checkpointing, unconditional auto-resume) — any future relaunch of this exact command is safe to retry blind.
-- **Cluster currently**: UP (us-west-2a as of last check) — tear down with `sky down -y harp-seed789-resume` once you're sure you don't need to inspect it further; it's done.
+- **Cluster currently**: torn down (confirmed gone as of 2026-12-12, `sky down` returned "Cluster(s) not found" — already terminated, likely auto-cleanup after job success). All results already pulled to S3, nothing lost.
 
 ---
 
