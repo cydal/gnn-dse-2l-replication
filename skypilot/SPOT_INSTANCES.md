@@ -47,6 +47,17 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **YAML**: `skypilot/block_moe_smoke_test.yaml`
 - **Launch command**: `sky launch -c block-moe-smoke skypilot/block_moe_smoke_test.yaml -y -d`
 - **Purpose**: cheap (20-epoch, single-seed) smoke test of the block-MoE implementation (commit `7792c37`) before committing to a full multi-seed run. Not runtime-tested locally (no torch in the local env) — this is the first real execution of the new code path. No periodic S3 sync loop included deliberately (short run, low preemption-window risk, throwaway if it fails).
-- **Status as of 2026-12-12**: launching.
+- **Status as of 2026-12-12**: SUCCEEDED (job 1, 20 epochs, no crashes, sane training curve). Confirmed the new code path works end-to-end before committing to the full run below. Numbers not meaningful (too few epochs) -- don't cite this run's Trans/Ind values as results.
 
-*(Add new entries below this line as new jobs are launched — block-MoE full multi-seed run, combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*
+### block-moe-seed123 / block-moe-seed456 / block-moe-seed789
+
+- **YAMLs**: `skypilot/block_moe_seed123.yaml`, `block_moe_seed456.yaml`, `block_moe_seed789.yaml` (identical except seed/checkpoint-name substitution)
+- **Launch commands**:
+  - `sky launch -c block-moe-seed123 skypilot/block_moe_seed123.yaml -y -d`
+  - `sky launch -c block-moe-seed456 skypilot/block_moe_seed456.yaml -y -d`
+  - `sky launch -c block-moe-seed789 skypilot/block_moe_seed789.yaml -y -d`
+- **Purpose**: the real block-MoE experiment per `block-moe-implementation-spec.md` §5 — 3 seeds, full 1000-epoch budget, `--eval_adaptation`, periodic S3 sync included (unlike the smoke test — these are long runs). Primary question: does fdtd-2d's after-adaptation RMSE improve beyond the noise floor vs. plain HARP (seed789's per-kernel number: 3.29), without gemm-ncubed improving by a similar margin.
+- **Status as of 2026-12-12**: launching, all 3 in parallel.
+- **Checkpoint names on S3**: `cache/ckpt_harp_seed{123,456,789}_block_moe_hidden256.pt`. Results: `notes/results_block_moe_seed{123,456,789}_hidden256.json`.
+
+*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*

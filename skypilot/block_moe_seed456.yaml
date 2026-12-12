@@ -1,0 +1,56 @@
+# Block-MoE full multi-seed run, seed 456. Per block-moe-implementation-spec.md:
+# 3 seeds minimum, full epoch budget, --eval_adaptation for the correct
+# after-adaptation macro Ind comparison. Smoke-tested clean (commit
+# 7792c37, block-moe-smoke job, 2026-12-12) before this run.
+#
+# Resume is automatic (no flag) as of commit 08faad2 -- re-running this
+# exact command after any preemption just works.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+  cd repo
+  git clone https://github.com/UCLA-VAST/HARP.git repos/HARP
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed456_block_moe_hidden256.pt cache/ || true
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/harp
+
+  ( while true; do
+      sleep 180
+      aws s3 cp ../../../cache/ckpt_harp_seed456_block_moe_hidden256.pt \
+        s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed456_block_moe_hidden256.pt --quiet
+    done ) &
+  SYNC_PID=$!
+
+  python harp_train.py \
+    --split_seed 456 --epochs 1000 --hidden 256 \
+    --block_moe --run_tag block_moe_hidden256 \
+    --eval_adaptation --no_wandb \
+    --out ../../../notes/results_block_moe_seed456_hidden256.json \
+    2>&1 | tee ../../../notes/train_block_moe_seed456_hidden256.log
+
+  kill $SYNC_PID 2>/dev/null || true
+
+  cd ../../..
+  aws s3 cp cache/ckpt_harp_seed456_block_moe_hidden256.pt \
+    s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed456_block_moe_hidden256.pt
+  aws s3 cp notes/results_block_moe_seed456_hidden256.json \
+    s3://chip-design-phase1-699027953666/notes/results_block_moe_seed456_hidden256.json
+  aws s3 cp notes/train_block_moe_seed456_hidden256.log \
+    s3://chip-design-phase1-699027953666/notes/train_block_moe_seed456_hidden256.log
