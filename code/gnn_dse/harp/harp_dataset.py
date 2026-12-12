@@ -84,6 +84,9 @@ class HarpGraphAssets:
     edge_attr: torch.Tensor
     context_mask: torch.Tensor  # (N,) float, 1.0 for X_contextnids (P-pooling node set)
     pragma_mask: torch.Tensor  # (N,) float, 1.0 for X_pragmanids (T-pooling node set, type==3) -- GUIDANCE.md 2026-12-17 separate_T
+    block_mask: torch.Tensor  # (N,) float, 1.0 for ALL pseudo-block nodes (unfiltered by pragma-adjacency) --
+    # block-moe-implementation-spec.md: distinct from scope_node_idxs below, which is the pragma-adjacent
+    # SUBSET used by NPT. This is HMoE's "X_pseudonids" equivalent -- the full pseudo-block node set.
     scope_node_idxs: list  # [node_index[n] for n in pseudo-block nodes with >=1 pragma neighbor]
     G: object = None  # kept for lazy per-design-point fill_pragma_vector calls
 
@@ -105,15 +108,20 @@ def build_harp_graph_assets(kernels, encoders):
             dtype=np.float32,
         )
 
+        all_pseudo_block_nodes = compute_pseudo_block_nodes(G)
+        block_mask = np.zeros((len(node_ids),), dtype=np.float32)
+        for pn in all_pseudo_block_nodes:
+            block_mask[node_index[pn]] = 1.0
+
         scope_node_idxs = [
-            node_index[pn] for pn in compute_pseudo_block_nodes(G) if find_pragma_node(G, pn)
+            node_index[pn] for pn in all_pseudo_block_nodes if find_pragma_node(G, pn)
         ]
 
         assets[kernel] = HarpGraphAssets(
             kernel=kernel, node_ids=node_ids, node_index=node_index,
             x=torch.from_numpy(static), edge_index=torch.from_numpy(edge_index),
             edge_attr=torch.from_numpy(edge_attr), context_mask=torch.from_numpy(context_mask),
-            pragma_mask=torch.from_numpy(pragma_mask),
+            pragma_mask=torch.from_numpy(pragma_mask), block_mask=torch.from_numpy(block_mask),
             scope_node_idxs=scope_node_idxs, G=G,
         )
     return assets
@@ -143,6 +151,7 @@ class LazyHarpDataset(Dataset):
         data = Data(x=assets.x, edge_index=assets.edge_index, edge_attr=assets.edge_attr)
         data.context_mask = assets.context_mask
         data.pragma_mask = assets.pragma_mask
+        data.block_mask = assets.block_mask
         data.scope_mask = torch.from_numpy(scope_mask)
         data.pragma_vec = torch.from_numpy(pragma_vec)
         data.pragmas = torch.tensor([pragma_point_vector(rec.point)], dtype=torch.float32)

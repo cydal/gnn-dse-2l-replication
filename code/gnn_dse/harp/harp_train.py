@@ -50,7 +50,7 @@ def harp_forward_fn(model, batch, device):
     batch = batch.to(device)
     out = model(
         batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.context_mask, batch.scope_mask,
-        batch.pragma_vec, pragma_mask=batch.pragma_mask, pragmas=batch.pragmas,
+        batch.pragma_vec, pragma_mask=batch.pragma_mask, pragmas=batch.pragmas, block_mask=batch.block_mask,
     )
     return out, batch.y
 
@@ -108,6 +108,21 @@ def main():
              "dedicated T-pooling stream -- an ablation of the two 2026-12-17 "
              "additions independently.",
     )
+    ap.add_argument(
+        "--block_moe", action="store_true",
+        help="block-moe-implementation-spec.md: enable the single-granularity "
+             "block-level mixture-of-experts, testing whether HMoE's "
+             "block-granularity mechanism specifically helps fdtd-2d-type "
+             "structural difficulty. Off by default -- opt-in, doesn't change "
+             "already-confirmed baseline HARP behavior.",
+    )
+    ap.add_argument("--block_moe_num_experts", type=int, default=4)
+    ap.add_argument(
+        "--block_moe_balance_weight", type=float, default=0.01,
+        help="weight on the MoE load-balancing auxiliary loss (cv_squared of "
+             "per-expert routed weight) -- small, this is a regularizer, not "
+             "the main objective.",
+    )
     ap.add_argument("--run_tag", default=None)
     ap.add_argument("--no_wandb", action="store_true", help="disable wandb logging (2026-12-08: on by default)")
     ap.add_argument("--no_amp", action="store_true")
@@ -133,9 +148,10 @@ def main():
     gae_T = separate_T and not args.no_gae_T
     model = HARPNet(
         in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS,
-        separate_T=separate_T, gae_T=gae_T, **hidden_kwargs,
+        separate_T=separate_T, gae_T=gae_T, block_moe=args.block_moe,
+        block_moe_num_experts=args.block_moe_num_experts, **hidden_kwargs,
     ).to(device)
-    print(f"separate_T={separate_T} gae_T={gae_T}")
+    print(f"separate_T={separate_T} gae_T={gae_T} block_moe={args.block_moe}")
     tag_suffix = f"_{args.run_tag}" if args.run_tag else ""
     wandb_run = wandb_utils.init_run(
         project="chip-design-phase1-harp",
@@ -223,6 +239,8 @@ def main():
                     # HARP's own model.py: total_loss += torch.abs(gae_loss) -- the gae
                     # reconstruction loss is added to the main QoR loss unscaled.
                     loss = loss + torch.abs(model.last_gae_loss)
+                if model.last_moe_balance_loss is not None:
+                    loss = loss + args.block_moe_balance_weight * model.last_moe_balance_loss
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
@@ -297,7 +315,8 @@ def main():
         def model_factory():
             return HARPNet(
                 in_dim=in_dim, edge_dim=encoders.edge_dim, targets=REGRESSION_TARGETS,
-                separate_T=separate_T, gae_T=gae_T, **hidden_kwargs,
+                separate_T=separate_T, gae_T=gae_T, block_moe=args.block_moe,
+                block_moe_num_experts=args.block_moe_num_experts, **hidden_kwargs,
             ).to(device)
 
         print("=== running HLSyn few-shot adaptation protocol ===")
