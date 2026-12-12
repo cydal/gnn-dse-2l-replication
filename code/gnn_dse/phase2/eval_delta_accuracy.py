@@ -144,7 +144,7 @@ def load_model_and_assets(checkpoint_path, device):
 
 def build_data_for_record(rec, assets, encoders, needs_struct):
     x = build_node_matrix(assets.node_ids, assets.node_index, assets.static, assets.pragma_nodes, rec.point, encoders)
-    data = Data(x=x, edge_index=assets.edge_index, edge_attr=assets.edge_attr)
+    data = Data(x=torch.from_numpy(x), edge_index=assets.edge_index, edge_attr=assets.edge_attr)
     if needs_struct:
         data.x_struct = torch.from_numpy(assets.struct_static.astype("float32"))
     return data
