@@ -42,4 +42,11 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 
 ---
 
-*(Add new entries below this line as new jobs are launched — block-MoE training, combined run, pragma-pair mining if run on a spot instance, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*
+### block-moe-smoke
+
+- **YAML**: `skypilot/block_moe_smoke_test.yaml`
+- **Launch command**: `sky launch -c block-moe-smoke skypilot/block_moe_smoke_test.yaml -y -d`
+- **Purpose**: cheap (20-epoch, single-seed) smoke test of the block-MoE implementation (commit `7792c37`) before committing to a full multi-seed run. Not runtime-tested locally (no torch in the local env) — this is the first real execution of the new code path. No periodic S3 sync loop included deliberately (short run, low preemption-window risk, throwaway if it fails).
+- **Status as of 2026-12-12**: launching.
+
+*(Add new entries below this line as new jobs are launched — block-MoE full multi-seed run, combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*

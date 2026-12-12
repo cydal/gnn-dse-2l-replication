@@ -1,0 +1,39 @@
+# Smoke test for block-MoE (commit 7792c37) -- NOT runtime-tested locally
+# (no torch in the local env). Short run (20 epochs, single seed) purely
+# to catch shape/runtime bugs cheaply before committing to a full
+# multi-seed run. See block-moe-implementation-spec.md.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+  cd repo
+  git clone https://github.com/UCLA-VAST/HARP.git repos/HARP
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/harp
+  python harp_train.py \
+    --split_seed 123 --epochs 20 --hidden 256 \
+    --block_moe --run_tag block_moe_smoke \
+    --no_wandb \
+    --out ../../../notes/results_block_moe_smoke.json \
+    2>&1 | tee ../../../notes/train_block_moe_smoke.log
+  cd ../../..
+  aws s3 cp notes/train_block_moe_smoke.log \
+    s3://chip-design-phase1-699027953666/notes/train_block_moe_smoke.log || true
+  aws s3 cp notes/results_block_moe_smoke.json \
+    s3://chip-design-phase1-699027953666/notes/results_block_moe_smoke.json || true
