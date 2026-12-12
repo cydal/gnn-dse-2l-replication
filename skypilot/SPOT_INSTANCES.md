@@ -57,7 +57,7 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
   - `sky launch -c block-moe-seed456 skypilot/block_moe_seed456.yaml -y -d`
   - `sky launch -c block-moe-seed789 skypilot/block_moe_seed789.yaml -y -d`
 - **Purpose**: the real block-MoE experiment per `block-moe-implementation-spec.md` §5 — 3 seeds, full 1000-epoch budget, `--eval_adaptation`, periodic S3 sync included (unlike the smoke test — these are long runs). Primary question: does fdtd-2d's after-adaptation RMSE improve beyond the noise floor vs. plain HARP (seed789's per-kernel number: 3.29), without gemm-ncubed improving by a similar margin.
-- **Status as of 2026-12-12**: launching, all 3 in parallel.
+- **Status as of 2026-12-12**: all 3 confirmed `SETTING_UP` on commit `7ba6ae4`, launched in parallel successfully. Long runs expected (prior HARP seeds early-stopped between epoch 300-800+).
 - **Checkpoint names on S3**: `cache/ckpt_harp_seed{123,456,789}_block_moe_hidden256.pt`. Results: `notes/results_block_moe_seed{123,456,789}_hidden256.json`.
 
 *(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*
