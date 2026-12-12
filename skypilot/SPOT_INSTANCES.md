@@ -60,4 +60,11 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **Status as of 2026-12-12**: all 3 confirmed `SETTING_UP` on commit `7ba6ae4`, launched in parallel successfully. Long runs expected (prior HARP seeds early-stopped between epoch 300-800+).
 - **Checkpoint names on S3**: `cache/ckpt_harp_seed{123,456,789}_block_moe_hidden256.pt`. Results: `notes/results_block_moe_seed{123,456,789}_hidden256.json`.
 
-*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*
+### delta-accuracy-smoke
+
+- **YAML**: `skypilot/delta_accuracy_smoke_test.yaml`
+- **Launch command**: `sky launch -c delta-accuracy-smoke skypilot/delta_accuracy_smoke_test.yaml -y -d`
+- **Purpose**: first runtime test of `eval_delta_accuracy.py` (commit `de52c5a`) — the actual Phase 2 delta-accuracy evaluation, against the existing baseline checkpoint (`cache/ckpt_regression_seed123.pt`) and the already-mined pairs (`notes/pragma_pairs_v18.json`). Not runtime-tested locally (no torch). A quick single pass, not a long-running job.
+- **Status as of 2026-12-13**: launching.
+
+*(Add new entries below this line as new jobs are launched — combined run, HARP+II-estimate port, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*

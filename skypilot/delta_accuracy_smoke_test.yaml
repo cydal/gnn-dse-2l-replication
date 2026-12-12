@@ -1,0 +1,40 @@
+# Smoke test for eval_delta_accuracy.py (commit de52c5a) -- NOT runtime-
+# tested locally (no torch in the local env). Runs against the existing
+# baseline GNN-DSE-2L checkpoint (cache/ckpt_regression_seed123.pt) and
+# the already-mined pragma pairs (notes/pragma_pairs_v18.json), both
+# already on S3 -- no new data generation needed for this one.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+  cd repo
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed123.pt cache/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/phase2
+  python eval_delta_accuracy.py \
+    --checkpoint ../../../cache/ckpt_regression_seed123.pt \
+    --pairs ../../../notes/pragma_pairs_v18.json \
+    --out ../../../notes/delta_accuracy_baseline_seed123.json \
+    2>&1 | tee ../../../notes/delta_accuracy_smoke.log
+  cd ../../..
+  aws s3 cp notes/delta_accuracy_smoke.log \
+    s3://chip-design-phase1-699027953666/notes/delta_accuracy_smoke.log || true
+  aws s3 cp notes/delta_accuracy_baseline_seed123.json \
+    s3://chip-design-phase1-699027953666/notes/delta_accuracy_baseline_seed123.json || true
