@@ -1,0 +1,39 @@
+# Smoke test for the HARP + II-estimate decoupled-projection port
+# (commit 91b51fd) -- NOT runtime-tested locally (no torch in the local
+# env). Short run (20 epochs, single seed) to catch shape/runtime bugs
+# cheaply before using this in the combined-approaches run.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+  cd repo
+  git clone https://github.com/UCLA-VAST/HARP.git repos/HARP
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/harp
+  python harp_train.py \
+    --split_seed 123 --epochs 20 --hidden 256 \
+    --ii_estimate --run_tag harp_ii_estimate_smoke \
+    --no_wandb \
+    --out ../../../notes/results_harp_ii_estimate_smoke.json \
+    2>&1 | tee ../../../notes/train_harp_ii_estimate_smoke.log
+  cd ../../..
+  aws s3 cp notes/train_harp_ii_estimate_smoke.log \
+    s3://chip-design-phase1-699027953666/notes/train_harp_ii_estimate_smoke.log || true
+  aws s3 cp notes/results_harp_ii_estimate_smoke.json \
+    s3://chip-design-phase1-699027953666/notes/results_harp_ii_estimate_smoke.json || true

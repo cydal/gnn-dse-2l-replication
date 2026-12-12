@@ -68,4 +68,11 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **Purpose**: first runtime test of `eval_delta_accuracy.py` (commit `de52c5a`) — the actual Phase 2 delta-accuracy evaluation, against the existing baseline checkpoint (`cache/ckpt_regression_seed123.pt`) and the already-mined pairs (`notes/pragma_pairs_v18.json`). Not runtime-tested locally (no torch). A quick single pass, not a long-running job.
 - **Status as of 2026-12-13**: launching.
 
-*(Add new entries below this line as new jobs are launched — combined run, HARP+II-estimate port, etc. Each entry should have: YAML path, launch command, purpose, and current status.)*
+### harp-ii-estimate-smoke
+
+- **YAML**: `skypilot/harp_ii_estimate_smoke_test.yaml`
+- **Launch command**: `sky launch -c harp-ii-estimate-smoke skypilot/harp_ii_estimate_smoke_test.yaml -y -d`
+- **Purpose**: smoke test for the HARP+II-estimate decoupled-projection port (commit `91b51fd`) — prerequisite for the combined-approaches run. 20 epochs, single seed, not runtime-tested locally.
+- **Status as of 2026-12-13**: launching.
+
+*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above.)*
