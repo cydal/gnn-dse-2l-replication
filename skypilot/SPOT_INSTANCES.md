@@ -90,12 +90,14 @@ All share the same purpose: the actual paper-bound result — does intervention-
 |---|---|---|---|
 | `delta-accuracy-baseline-validated` | `delta_accuracy_baseline_validated.yaml` | `notes/best_model_regression_seed123.pt` | validated OK (0.315613 exact match), pairs eval running |
 | `delta-eval-baseline-seed456` | `delta_eval_baseline_seed456.yaml` | `notes/best_model_regression_seed456.pt` | launched |
-| `delta-eval-harp-seed123` | `delta_eval_harp_seed123.yaml` | `cache/ckpt_harp_seed123_harp_gaeT_hidden256.pt` | launched |
-| `delta-eval-harp-seed456` | `delta_eval_harp_seed456.yaml` | `cache/ckpt_harp_seed456_harp_gaeT_hidden256.pt` | launched |
-| `delta-eval-harp-seed789` | `delta_eval_harp_seed789.yaml` | `cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt` | launched |
-| `delta-eval-blockmoe-seed123` | `delta_eval_blockmoe_seed123.yaml` | `cache/ckpt_harp_seed123_block_moe_hidden256.pt` | launched |
-| `delta-eval-blockmoe-seed456` | `delta_eval_blockmoe_seed456.yaml` | `cache/ckpt_harp_seed456_block_moe_hidden256.pt` | launched |
-| `delta-eval-blockmoe-seed789` | `delta_eval_blockmoe_seed789.yaml` | `cache/ckpt_harp_seed789_block_moe_hidden256.pt` | launched |
+| `delta-eval-harp-seed123` | `delta_eval_harp_seed123.yaml` | `cache/ckpt_harp_seed123_harp_gaeT_hidden256.pt` | relaunched with fix (commit `d996250`) |
+| `delta-eval-harp-seed456` | `delta_eval_harp_seed456.yaml` | `cache/ckpt_harp_seed456_harp_gaeT_hidden256.pt` | relaunched with fix |
+| `delta-eval-harp-seed789` | `delta_eval_harp_seed789.yaml` | `cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt` | relaunched with fix |
+| `delta-eval-blockmoe-seed123` | `delta_eval_blockmoe_seed123.yaml` | `cache/ckpt_harp_seed123_block_moe_hidden256.pt` | relaunched with fix |
+| `delta-eval-blockmoe-seed456` | `delta_eval_blockmoe_seed456.yaml` | `cache/ckpt_harp_seed456_block_moe_hidden256.pt` | relaunched with fix |
+| `delta-eval-blockmoe-seed789` | `delta_eval_blockmoe_seed789.yaml` | `cache/ckpt_harp_seed789_block_moe_hidden256.pt` | relaunched with fix |
+
+**Root cause of the first-round failures (`harp-seed123`, `blockmoe-seed789`, both FAILED in ~12s with a tensor-size mismatch; the other 4 HARP-family jobs were torn down before diagnosis, presumably the same bug)**: `harp_train.py`'s periodic checkpoint save never included `"args": vars(args)` at all — unlike `train.py`/`codet5_baseline.py`, which both do. Every HARP checkpoint ever trained has no stored config to self-detect from, so `eval_delta_accuracy_harp.py`'s self-configuration silently defaulted to `hidden=64` (real value: 256) and `block_moe=False` (real value: True for the block-MoE checkpoints). Fixed two ways: `harp_train.py` now saves `args` going forward (closes this for any future HARP training), and `eval_delta_accuracy_harp.py` now accepts explicit `--hidden`/`--block_moe`/`--split_seed` overrides and refuses to guess if neither stored args nor an override exists — the 6 YAMLs above all pass the real config explicitly now, since every existing checkpoint predates the fix.
 
 Launch command pattern: `sky launch -c <cluster> skypilot/<yaml> -y -d`. All are quick inference-only jobs (no training) — expect these to finish in minutes, not hours, unlike the training jobs above.
 
