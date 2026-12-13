@@ -302,6 +302,11 @@ def main():
                     "best_val": best_val, "best_state": best_state, "best_val_epoch": best_val_epoch,
                     "best_ind": best_ind, "best_ind_state": best_ind_state, "best_ind_epoch": best_ind_epoch,
                     "epochs_no_improve": epochs_no_improve, "rng_state": torch.get_rng_state(),
+                    # 2026-12-13: was missing entirely (unlike train.py/codet5_baseline.py, which both
+                    # save this) -- caused eval_delta_accuracy_harp.py to silently default to wrong
+                    # model config (hidden=64 instead of the real 256, block_moe=False even when True)
+                    # for every existing HARP checkpoint, all trained before this fix.
+                    "args": vars(args),
                 },
                 ckpt_path,
             )

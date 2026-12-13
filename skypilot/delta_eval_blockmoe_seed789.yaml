@@ -31,9 +31,9 @@ run: |
   cd repo
   source venv/bin/activate
   cd code/gnn_dse/phase2
-  python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed789_block_moe_hidden256.pt --validate \
+  python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed789_block_moe_hidden256.pt --hidden 256 --block_moe --split_seed 789 --validate \
     2>&1 | tee ../../../notes/delta_accuracy_validate_blockmoe_seed789.log
-  python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed789_block_moe_hidden256.pt \
+  python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed789_block_moe_hidden256.pt --hidden 256 --block_moe --split_seed 789 \
     --pairs ../../../notes/pragma_pairs_v18.json \
     --out ../../../notes/delta_accuracy_blockmoe_seed789.json \
     2>&1 | tee ../../../notes/delta_accuracy_eval_blockmoe_seed789.log
