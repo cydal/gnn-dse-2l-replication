@@ -82,4 +82,23 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **Purpose**: corrected delta-accuracy run against the CONFIRMED true Phase 1 baseline (`notes/best_model_regression_seed123.pt`), not the wrong checkpoint (`cache/ckpt_regression_seed123.pt`) used in the first pilot. Runs `--validate` first (cross-checks this script's feature construction against the trusted pipeline) before the real pairs evaluation — **check `notes/delta_accuracy_validate_seed123.log` for the VALIDATION line before trusting the eval output.**
 - **Status as of 2026-12-13**: launching.
 
-*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above. **Before trusting any checkpoint found by filename alone, confirm it with --validate or its own sidecar files** — see the seed123 checkpoint-identity correction above.)*
+### Full delta-accuracy multi-seed, multi-architecture sweep (2026-12-13)
+
+All share the same purpose: the actual paper-bound result — does intervention-direction accuracy hold up across seeds and architectures, especially on unseen (Ind) kernels. Each runs `--validate` before the real pairs evaluation.
+
+| cluster | YAML | checkpoint | status |
+|---|---|---|---|
+| `delta-accuracy-baseline-validated` | `delta_accuracy_baseline_validated.yaml` | `notes/best_model_regression_seed123.pt` | validated OK (0.315613 exact match), pairs eval running |
+| `delta-eval-baseline-seed456` | `delta_eval_baseline_seed456.yaml` | `notes/best_model_regression_seed456.pt` | launched |
+| `delta-eval-harp-seed123` | `delta_eval_harp_seed123.yaml` | `cache/ckpt_harp_seed123_harp_gaeT_hidden256.pt` | launched |
+| `delta-eval-harp-seed456` | `delta_eval_harp_seed456.yaml` | `cache/ckpt_harp_seed456_harp_gaeT_hidden256.pt` | launched |
+| `delta-eval-harp-seed789` | `delta_eval_harp_seed789.yaml` | `cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt` | launched |
+| `delta-eval-blockmoe-seed123` | `delta_eval_blockmoe_seed123.yaml` | `cache/ckpt_harp_seed123_block_moe_hidden256.pt` | launched |
+| `delta-eval-blockmoe-seed456` | `delta_eval_blockmoe_seed456.yaml` | `cache/ckpt_harp_seed456_block_moe_hidden256.pt` | launched |
+| `delta-eval-blockmoe-seed789` | `delta_eval_blockmoe_seed789.yaml` | `cache/ckpt_harp_seed789_block_moe_hidden256.pt` | launched |
+
+Launch command pattern: `sky launch -c <cluster> skypilot/<yaml> -y -d`. All are quick inference-only jobs (no training) — expect these to finish in minutes, not hours, unlike the training jobs above.
+
+**Not yet covered by this sweep**: HARP+II-estimate (only a 20-epoch smoke-test checkpoint exists, `ckpt_harp_seed123_harp_ii_estimate_smoke.pt` — not a real trained model, don't evaluate delta-accuracy on it yet; would need a full multi-seed training run first, same as block-MoE got).
+
+*(Add new entries below this line as new jobs are launched. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above. **Before trusting any checkpoint found by filename alone, confirm it with --validate or its own sidecar files** — see the seed123 checkpoint-identity correction above.)*
