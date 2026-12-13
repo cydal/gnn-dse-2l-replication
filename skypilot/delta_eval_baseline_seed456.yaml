@@ -1,0 +1,42 @@
+# Delta-accuracy sweep: baseline seed456 (correct "best_model" format checkpoint).
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/best_model_regression_seed456.pt cache/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/phase2
+  python eval_delta_accuracy.py --checkpoint ../../../cache/best_model_regression_seed456.pt --validate \
+    2>&1 | tee ../../../notes/delta_accuracy_validate_baseline_seed456.log
+  python eval_delta_accuracy.py --checkpoint ../../../cache/best_model_regression_seed456.pt \
+    --pairs ../../../notes/pragma_pairs_v18.json \
+    --out ../../../notes/delta_accuracy_baseline_seed456.json \
+    2>&1 | tee ../../../notes/delta_accuracy_eval_baseline_seed456.log
+  cd ../../..
+  aws s3 cp notes/delta_accuracy_validate_baseline_seed456.log s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_eval_baseline_seed456.log s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_baseline_seed456.json s3://chip-design-phase1-699027953666/notes/ || true
