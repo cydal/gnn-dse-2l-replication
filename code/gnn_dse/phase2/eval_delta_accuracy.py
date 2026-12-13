@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # code/gnn_dse
 
 from dataset import (  # noqa: E402
-    IND_TEST_KERNELS, REGRESSION_TARGETS, build_records_for_kernel, fit_encoders, build_graph_assets,
+    IND_TEST_KERNELS, REGRESSION_TARGETS, build_records_for_kernel, fit_encoders, build_graph_assets, build_dataset,
 )
 from features import build_node_matrix, TYPED_EDGE_DIM  # noqa: E402
 from model import GNN_DSE_2L, GNN_DSE_2L_DecoupledStruct  # noqa: E402
@@ -132,14 +132,84 @@ def load_model_and_assets(checkpoint_path, device):
     else:
         model = GNN_DSE_2L(in_dim=in_dim, edge_dim=edge_dim, targets=REGRESSION_TARGETS).to(device)
 
-    model.load_state_dict(ckpt["best_state"])
+    # Two checkpoint formats exist in this project's S3 cache, with two
+    # separate histories: the periodic-checkpoint format (key "best_state",
+    # cache/ckpt_*.pt, can be silently overwritten by a LATER untagged run --
+    # confirmed to have happened: cache/ckpt_regression_seed123.pt is NOT
+    # the Phase 1 baseline, it's whatever later untagged run overwrote it)
+    # and the final-best-model format (key "model_state",
+    # notes/best_model_*.pt, one save at the end of a run, not reused as a
+    # mid-training cache slot). Support both explicitly rather than
+    # guessing which one a given path is.
+    state_dict = ckpt.get("best_state") or ckpt.get("model_state")
+    if state_dict is None:
+        raise ValueError(f"checkpoint at {checkpoint_path} has neither 'best_state' nor 'model_state' key")
+    model.load_state_dict(state_dict)
     model.eval()
     print(
         f"loaded checkpoint config: structural_features={structural_features} "
         f"critical_path_feature={critical_path_feature} ii_estimate_feature={ii_estimate_feature} "
         f"decoupled_feature={decoupled_feature!r} typed_edges={typed_edges} -> in_dim={in_dim} edge_dim={edge_dim}"
     )
-    return model, graph_assets, encoders, decoupled_feature is not None
+    return model, graph_assets, encoders, decoupled_feature is not None, ckpt_args
+
+
+@torch.no_grad()
+def rmse_on_records(model, records, graph_assets, encoders, device, needs_struct, via="own"):
+    """Two independent ways to compute RMSE on the same records, so they
+    can be cross-checked against each other:
+      via="own":      this script's own build_data_for_record path.
+      via="official": dataset.py's LazyDesignPointDataset.__getitem__ path
+                      (the one train.py itself uses) -- requires records
+                      and graph_assets produced by build_dataset, not this
+                      script's own build_graph_assets call.
+    If both agree, this script's hand-rolled feature construction is
+    faithful to the trusted pipeline, not just "doesn't crash"."""
+    from dataset import LazyDesignPointDataset
+    sq_err, n = 0.0, 0
+    for rec in records:
+        assets = graph_assets[rec.kernel]
+        if via == "own":
+            data = build_data_for_record(rec, assets, encoders, needs_struct)
+        else:
+            ds = LazyDesignPointDataset([rec], {rec.kernel: assets}, encoders)
+            data = ds[0]
+        pred = predict_perf_log2(model, data, device, needs_struct)
+        true = rec.y[0, 0].item()
+        sq_err += (pred - true) ** 2
+        n += 1
+    return math.sqrt(sq_err / n) if n else None
+
+
+def validate_against_official_pipeline(checkpoint_path, device):
+    """The correctness check: recompute Trans RMSE for this checkpoint via
+    BOTH this script's own feature construction AND the project's already-
+    trusted LazyDesignPointDataset pipeline, on the identical held-out
+    records. They should match closely. Also prints the raw numbers so
+    they can be eyeballed against a checkpoint's known/previously-reported
+    Trans RMSE, if one exists (e.g. the Phase 1 baseline's known
+    ~0.786-0.79)."""
+    model, own_graph_assets, encoders, needs_struct, ckpt_args = load_model_and_assets(checkpoint_path, device)
+    split_seed = ckpt_args.get("split_seed", 123)
+
+    official_encoders, official_graph_assets, splits = build_dataset(
+        HLSYN_DESIGNS_DIR, HLSYN_GRAPHS_DIR, task="regression", split_seed=split_seed, encoders=encoders,
+        structural_features=bool(ckpt_args.get("structural_features")),
+        typed_edges=bool(ckpt_args.get("typed_edges")),
+        critical_path_feature=bool(ckpt_args.get("critical_path_feature")),
+        ii_estimate_feature=bool(ckpt_args.get("ii_estimate_feature")),
+        decoupled_feature=ckpt_args.get("decoupled_feature"),
+    )
+    trans_records = splits["trans_test"].records
+
+    rmse_official = rmse_on_records(model, trans_records, official_graph_assets, official_encoders, device, needs_struct, via="official")
+    rmse_own = rmse_on_records(model, trans_records, own_graph_assets, encoders, device, needs_struct, via="own")
+    print(f"VALIDATION -- Trans perf RMSE (log2-space): official_pipeline={rmse_official:.6f} this_script={rmse_own:.6f} diff={abs(rmse_official - rmse_own):.6f}")
+    if abs(rmse_official - rmse_own) > 1e-4:
+        print("WARNING: mismatch exceeds floating-point tolerance -- this script's feature construction likely diverges from the trusted pipeline somewhere. Do not trust delta-accuracy results from this checkpoint until resolved.")
+    else:
+        print("OK: this script's feature construction matches the trusted pipeline to floating-point precision.")
+    return rmse_official, rmse_own
 
 
 def build_data_for_record(rec, assets, encoders, needs_struct):
@@ -208,18 +278,28 @@ def summarize(results, label):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", required=True, help="path to a train.py-produced checkpoint (.pt) with 'best_state'")
+    ap.add_argument("--checkpoint", required=True, help="path to a train.py-produced checkpoint (.pt), either format ('best_state' or 'model_state')")
     ap.add_argument("--pairs", default=DEFAULT_PAIRS_PATH)
     ap.add_argument("--out", default=None)
+    ap.add_argument(
+        "--validate", action="store_true",
+        help="cross-check this script's feature construction against the trusted LazyDesignPointDataset "
+             "pipeline on the official Trans split before running any delta-accuracy evaluation. Exits "
+             "after validation -- doesn't run the pairs evaluation in the same invocation.",
+    )
     args = ap.parse_args()
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     print(f"device: {device}")
 
+    if args.validate:
+        validate_against_official_pipeline(args.checkpoint, device)
+        return
+
     with open(args.pairs) as f:
         all_pairs = json.load(f)
 
-    model, graph_assets, encoders, needs_struct = load_model_and_assets(args.checkpoint, device)
+    model, graph_assets, encoders, needs_struct, _ckpt_args = load_model_and_assets(args.checkpoint, device)
 
     trans_results, ind_results = [], []
     per_kernel_summary = {}
