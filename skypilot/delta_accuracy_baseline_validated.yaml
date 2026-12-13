@@ -1,0 +1,61 @@
+# Corrected delta-accuracy run against the CONFIRMED true Phase 1
+# baseline checkpoint (notes/best_model_regression_seed123.pt --
+# confirmed via its per_kernel/adapt_protocol sidecars matching the
+# canonical after_adaptation_macro=1.743 number to 6+ decimal places).
+# The original pilot used cache/ckpt_regression_seed123.pt, which turned
+# out to be a different checkpoint that silently overwrote the same
+# untagged cache slot in a later run -- see commit 89ec968.
+#
+# Runs --validate first (cross-checks this script's own feature
+# construction against the trusted pipeline) before the real pairs
+# evaluation -- check the log for the VALIDATION line before trusting
+# anything below it.
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/best_model_regression_seed123.pt cache/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/phase2
+  python eval_delta_accuracy.py \
+    --checkpoint ../../../cache/best_model_regression_seed123.pt \
+    --validate \
+    2>&1 | tee ../../../notes/delta_accuracy_validate_seed123.log
+  echo "=== validation done, proceeding to pairs evaluation ==="
+  python eval_delta_accuracy.py \
+    --checkpoint ../../../cache/best_model_regression_seed123.pt \
+    --pairs ../../../notes/pragma_pairs_v18.json \
+    --out ../../../notes/delta_accuracy_baseline_seed123_CORRECTED.json \
+    2>&1 | tee ../../../notes/delta_accuracy_eval_seed123_CORRECTED.log
+  cd ../../..
+  aws s3 cp notes/delta_accuracy_validate_seed123.log \
+    s3://chip-design-phase1-699027953666/notes/delta_accuracy_validate_seed123.log || true
+  aws s3 cp notes/delta_accuracy_eval_seed123_CORRECTED.log \
+    s3://chip-design-phase1-699027953666/notes/delta_accuracy_eval_seed123_CORRECTED.log || true
+  aws s3 cp notes/delta_accuracy_baseline_seed123_CORRECTED.json \
+    s3://chip-design-phase1-699027953666/notes/delta_accuracy_baseline_seed123_CORRECTED.json || true

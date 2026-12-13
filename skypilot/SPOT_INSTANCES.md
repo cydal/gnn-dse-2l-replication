@@ -75,4 +75,11 @@ S3 bucket: `s3://chip-design-phase1-699027953666/` — `cache/` (checkpoints + d
 - **Purpose**: smoke test for the HARP+II-estimate decoupled-projection port (commit `91b51fd`) — prerequisite for the combined-approaches run. 20 epochs, single seed, not runtime-tested locally.
 - **Status as of 2026-12-13**: launching.
 
-*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above.)*
+### delta-accuracy-baseline-validated
+
+- **YAML**: `skypilot/delta_accuracy_baseline_validated.yaml`
+- **Launch command**: `sky launch -c delta-accuracy-baseline-validated skypilot/delta_accuracy_baseline_validated.yaml -y -d`
+- **Purpose**: corrected delta-accuracy run against the CONFIRMED true Phase 1 baseline (`notes/best_model_regression_seed123.pt`), not the wrong checkpoint (`cache/ckpt_regression_seed123.pt`) used in the first pilot. Runs `--validate` first (cross-checks this script's feature construction against the trusted pipeline) before the real pairs evaluation — **check `notes/delta_accuracy_validate_seed123.log` for the VALIDATION line before trusting the eval output.**
+- **Status as of 2026-12-13**: launching.
+
+*(Add new entries below this line as new jobs are launched — combined run, etc. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above. **Before trusting any checkpoint found by filename alone, confirm it with --validate or its own sidecar files** — see the seed123 checkpoint-identity correction above.)*
