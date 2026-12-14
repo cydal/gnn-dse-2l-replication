@@ -124,7 +124,9 @@ Same 8 clusters/YAMLs as the sweep above, relaunched with the same command (all 
 | `delta-eval-blockmoe-seed456` | `delta_accuracy_raw_blockmoe_seed456.json` |
 | `delta-eval-blockmoe-seed789` | `delta_accuracy_raw_blockmoe_seed789.json` |
 
-Launch command pattern (unchanged): `sky launch -c <cluster> skypilot/<yaml>.yaml -y -d`. Quick inference-only jobs, minutes not hours. Download all 8 raw files, then run `analyze_delta_results.py --magnitude_stratify --raw_results notes/delta_accuracy_raw_*.json` once collected.
+Launch command pattern (unchanged): `sky launch -c <cluster> skypilot/<yaml>.yaml -y -d`. Quick inference-only jobs, minutes not hours.
+
+**Status 2026-12-14: all 8 SUCCEEDED, raw files downloaded, magnitude-stratification run.** Result (pooled across all 8, quartiles by |true_delta|): Trans sign-match rises sharply with magnitude (0.51 → 0.91 top quartile) — real, strong, structure-dependent capability on seen kernels. Ind sign-match stays flat and low across all quartiles (0.53 → 0.66 top quartile), **never clearing the 0.678 trivial-baseline floor even for the largest/most consequential edits**. See finding #9 in `../phase1.5-findings-catalog.md` for the full writeup. All 8 clusters can be torn down now (`sky down -y <cluster>` for each) — nothing further needed from them.
 
 *(Add new entries below this line as new jobs are launched.)*
 
