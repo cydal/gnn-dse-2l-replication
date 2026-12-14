@@ -147,6 +147,8 @@ Closes a real protocol gap: the project's absolute-accuracy Ind numbers are repo
 
 Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Quick, inference+light-fine-tuning only (no full training) -- expect minutes, like the raw-dump sweep. Output: `notes/delta_accuracy_adapt_<name>.json` (per-kernel before/after-adaptation sign-match on the fixed 30% holdout) + matching `.log`.
 
+**Status 2026-12-14: all 8 SUCCEEDED, all torn down.** Result: mean before-adaptation (zero-shot) sign-match 0.577, mean after-adaptation 0.557 -- few-shot adaptation does NOT close the Ind generalization gap (no consistent direction across runs, slightly negative on average). Rules out "it's just a zero-shot-protocol artifact" as an explanation for finding #9's Ind generalization failure. Full per-run table in finding #9, `../phase1.5-findings-catalog.md`.
+
 ### Delta-consistency training objective, baseline-only first stage (2026-12-14)
 
 `delta-consistency-training-spec.md`'s core experiment: `train.py --delta_loss_weight 1.0 --delta_margin 0.1 --delta_batch_size 32 --run_tag delta_consistency` adds a pairwise margin loss over mined Trans-kernel, train-split-only pragma pairs (see `code/gnn_dse/phase2/delta_pairs_utils.py`) to the plain baseline's regression loss. **Isolated to the baseline architecture only** (train.py raises if combined with any other feature/architecture flag) -- confounding an untested training-objective change with an untested architecture change would make a negative result uninterpretable. `--run_tag delta_consistency` is mandatory, not cosmetic: it keeps this checkpoint from colliding with the existing untagged baseline checkpoints (the exact checkpoint-identity bug already found once -- see the seed123 correction above).
@@ -156,6 +158,8 @@ Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Quick, inference+light-
 | `delta-consistency-baseline-seed123` | `delta_consistency_baseline_seed123.yaml` | `cache/ckpt_regression_seed123_delta_consistency.pt` |
 | `delta-consistency-baseline-seed456` | `delta_consistency_baseline_seed456.yaml` | `cache/ckpt_regression_seed456_delta_consistency.pt` |
 | `delta-consistency-baseline-seed789` | `delta_consistency_baseline_seed789.yaml` | `cache/ckpt_regression_seed789_delta_consistency.pt` |
+
+**Status 2026-12-14 23:20 UTC: all 3 launched and UP (spot capacity was scarce -- lots of region retries across the batch; seed789 needed a manual relaunch after the first batch's backgrounded output didn't show it completing). Training in progress, 1000-epoch budget, expect hours.** Check with `sky queue <cluster>` for epoch progress (each prints `epoch N train_loss=... val_ALL_rmse=... ind_ALL_rmse=...` per line). Periodic S3 checkpoint sync is running (every 180s) so these are safe to let run unattended -- if a cluster goes missing, check S3 for `cache/ckpt_regression_seed{N}_delta_consistency.pt` before assuming preemption (standing rule), then just re-run the same launch command (auto-resumes).
 
 Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Full training run (1000 epochs, same budget as every other baseline run), periodic S3 checkpoint sync included -- expect hours, not minutes. Success criterion stated in advance (not post-hoc): does Ind sign-match on `eval_delta_accuracy.py --checkpoint notes/best_model_regression_seed{N}_delta_consistency_selected_by_val.pt` beat the 0.678 trivial-baseline floor (finding #9), not just 0.5 chance -- and does absolute Ind RMSE regress as a tradeoff (report both regardless of outcome).
 
