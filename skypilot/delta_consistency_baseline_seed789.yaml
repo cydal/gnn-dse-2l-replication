@@ -51,6 +51,7 @@ run: |
     --task regression --split_seed 789 --epochs 1000 \
     --delta_loss_weight 1.0 --delta_margin 0.1 --delta_batch_size 32 \
     --run_tag delta_consistency --eval_adaptation --no_wandb \
+    --checkpoint_every 2 \
     --out ../../notes/results_delta_consistency_seed789.json \
     2>&1 | tee ../../notes/train_delta_consistency_seed789.log
 
