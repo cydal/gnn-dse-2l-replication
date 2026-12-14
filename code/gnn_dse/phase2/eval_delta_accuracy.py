@@ -28,14 +28,19 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 
 import torch
+from torch.utils.data import Subset
 from torch_geometric.data import Data, Batch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # code/gnn_dse
 
+from eval_utils import (  # noqa: E402
+    fine_tune, TEST_HOLDOUT_RATIO, ADAPTATION_NUM_DP, NUM_MINI_EPOCHS, REPEAT_TIMES, ADAPT_LR, ADAPT_WEIGHT_DECAY,
+)
 from dataset import (  # noqa: E402
     IND_TEST_KERNELS, REGRESSION_TARGETS, build_records_for_kernel, fit_encoders, build_graph_assets, build_dataset,
 )
@@ -278,6 +283,137 @@ def summarize(results, label):
     }
 
 
+def _struct_forward_fn(model, batch, device):
+    batch = batch.to(device)
+    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch, batch.x_struct)
+    return out, batch.y
+
+
+def _plain_forward_fn(model, batch, device):
+    batch = batch.to(device)
+    out = model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+    return out, batch.y
+
+
+def adapt_and_evaluate_delta_accuracy(checkpoint_path, pairs_path, device):
+    """The non-zero-shot check: the project's own absolute-accuracy Ind
+    numbers are reported AFTER a per-kernel few-shot adaptation step
+    (eval_utils.run_adaptation_protocol -- see finding #1), but the
+    delta-accuracy sweep so far evaluated pairs on the raw, un-adapted
+    best_state, a genuinely zero-shot protocol. This reuses
+    eval_utils.fine_tune (the exact same adaptation code, not a
+    reimplementation) to check whether a small amount of real adaptation
+    data from an unseen kernel also unlocks correct pragma-edit-direction
+    prediction for that kernel -- same 20-point/10-mini-epoch/5-repeat
+    budget as the absolute-accuracy protocol, for a fair comparison.
+
+    Only evaluates pairs whose BOTH endpoints fall in the kernel's fixed
+    30% holdout split (same split eval_utils uses) -- these are never
+    used for adaptation, in any repeat, so before vs. after is a fair
+    comparison on the identical pair set."""
+    model, graph_assets, encoders, needs_struct, ckpt_args = load_model_and_assets(checkpoint_path, device)
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    split_seed = ckpt_args.get("split_seed", 123)
+    decoupled_feature = ckpt_args.get("decoupled_feature")
+    extra_node_dims = (
+        (3 if ckpt_args.get("structural_features") else 0)
+        + (1 if ckpt_args.get("critical_path_feature") else 0)
+        + (1 if ckpt_args.get("ii_estimate_feature") else 0)
+    )
+
+    _, official_graph_assets, splits = build_dataset(
+        HLSYN_DESIGNS_DIR, HLSYN_GRAPHS_DIR, task="regression", split_seed=split_seed, encoders=encoders,
+        structural_features=bool(ckpt_args.get("structural_features")),
+        typed_edges=bool(ckpt_args.get("typed_edges")),
+        critical_path_feature=bool(ckpt_args.get("critical_path_feature")),
+        ii_estimate_feature=bool(ckpt_args.get("ii_estimate_feature")),
+        decoupled_feature=decoupled_feature,
+    )
+    ind_dataset = splits["ind_test"]
+    edge_dim = encoders.edge_dim + (TYPED_EDGE_DIM if ckpt_args.get("typed_edges") else 0)
+
+    def model_factory():
+        if decoupled_feature:
+            from model import GNN_DSE_2L_DecoupledStruct
+
+            return GNN_DSE_2L_DecoupledStruct(
+                in_dim=encoders.node_dim, edge_dim=edge_dim, targets=REGRESSION_TARGETS, struct_dim=1,
+            ).to(device)
+        from model import GNN_DSE_2L
+
+        return GNN_DSE_2L(in_dim=encoders.node_dim + extra_node_dims, edge_dim=edge_dim, targets=REGRESSION_TARGETS).to(device)
+
+    forward_fn = _struct_forward_fn if needs_struct else _plain_forward_fn
+
+    by_kernel = {}
+    for i, rec in enumerate(ind_dataset.records):
+        by_kernel.setdefault(rec.kernel, []).append(i)
+
+    with open(pairs_path) as f:
+        all_pairs = json.load(f)
+
+    before_results, after_results = [], []
+    per_kernel = {}
+    for kernel in sorted(IND_TEST_KERNELS):
+        idxs = by_kernel.get(kernel, [])
+        if not idxs or kernel not in all_pairs:
+            continue
+        rng = random.Random(123)  # matches eval_utils.run_adaptation_protocol exactly
+        idxs_shuffled = idxs[:]
+        rng.shuffle(idxs_shuffled)
+        n_holdout = int(len(idxs_shuffled) * TEST_HOLDOUT_RATIO)
+        holdout_idxs = set(idxs_shuffled[:n_holdout])
+        pool_idxs = idxs_shuffled[n_holdout:]
+
+        by_key = {point_key(ind_dataset.records[i].point): i for i in idxs}
+        eligible = []
+        for pair in all_pairs[kernel]["pairs"]:
+            true_delta = pair.get("delta_perf_log2")
+            if true_delta is None:
+                continue
+            fi, ti = by_key.get(point_key(pair["from_point"])), by_key.get(point_key(pair["to_point"]))
+            if fi in holdout_idxs and ti in holdout_idxs:
+                eligible.append((fi, ti, true_delta))
+        if not eligible:
+            continue
+
+        model.load_state_dict(best_state)
+        kernel_before = []
+        for fi, ti, true_delta in eligible:
+            pred_from = predict_perf_log2(model, ind_dataset[fi], device, needs_struct)
+            pred_to = predict_perf_log2(model, ind_dataset[ti], device, needs_struct)
+            kernel_before.append((pred_to - pred_from >= 0) == (true_delta >= 0))
+
+        kernel_after_repeats = []
+        for repeat in range(REPEAT_TIMES):
+            rep_rng = random.Random(repeat)
+            adapt_idxs = rep_rng.sample(pool_idxs, ADAPTATION_NUM_DP)
+            adapt_subset = Subset(ind_dataset, adapt_idxs)
+            adapted_model = fine_tune(
+                model_factory, best_state, adapt_subset, device,
+                lr=ADAPT_LR, weight_decay=ADAPT_WEIGHT_DECAY, num_mini_epochs=NUM_MINI_EPOCHS, forward_fn=forward_fn,
+            )
+            repeat_matches = []
+            for fi, ti, true_delta in eligible:
+                pred_from = predict_perf_log2(adapted_model, ind_dataset[fi], device, needs_struct)
+                pred_to = predict_perf_log2(adapted_model, ind_dataset[ti], device, needs_struct)
+                repeat_matches.append((pred_to - pred_from >= 0) == (true_delta >= 0))
+            kernel_after_repeats.append(sum(repeat_matches) / len(repeat_matches))
+
+        before_rate = sum(kernel_before) / len(kernel_before)
+        after_rate = sum(kernel_after_repeats) / len(kernel_after_repeats)
+        per_kernel[kernel] = {"n_eligible_pairs": len(eligible), "before_adaptation_sign_match": before_rate, "after_adaptation_sign_match": after_rate}
+        print(f"{kernel}: n_eligible_pairs={len(eligible)} before_adaptation={before_rate:.4f} after_adaptation={after_rate:.4f}")
+        before_results.extend(kernel_before)
+        after_results.append(after_rate)  # macro -- each kernel contributes one (already repeat-averaged) number
+
+    overall_before = sum(before_results) / len(before_results) if before_results else None
+    overall_after_macro = sum(after_results) / len(after_results) if after_results else None
+    print(f"\nOVERALL (pooled, micro) zero-shot before_adaptation sign-match: {overall_before}")
+    print(f"OVERALL (macro, per-kernel mean) after_adaptation sign-match: {overall_after_macro}")
+    return {"per_kernel": per_kernel, "overall_before_adaptation_micro": overall_before, "overall_after_adaptation_macro": overall_after_macro}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True, help="path to a train.py-produced checkpoint (.pt), either format ('best_state' or 'model_state')")
@@ -294,6 +430,15 @@ def main():
              "pipeline on the official Trans split before running any delta-accuracy evaluation. Exits "
              "after validation -- doesn't run the pairs evaluation in the same invocation.",
     )
+    ap.add_argument(
+        "--adapt", action="store_true",
+        help="run the few-shot-adapted delta-accuracy check instead of the zero-shot pairs eval: "
+             "per Ind kernel, fine-tune on 20 real points from that kernel (same budget as "
+             "eval_utils.run_adaptation_protocol, 5 repeats averaged), then re-evaluate the mined "
+             "pairs whose endpoints are in that kernel's held-out 30% -- see "
+             "adapt_and_evaluate_delta_accuracy's docstring for why this check matters (finding #1's "
+             "zero-shot-vs-few-shot distinction, applied to delta-accuracy). Exits after, like --validate.",
+    )
     args = ap.parse_args()
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -301,6 +446,14 @@ def main():
 
     if args.validate:
         validate_against_official_pipeline(args.checkpoint, device)
+        return
+
+    if args.adapt:
+        result = adapt_and_evaluate_delta_accuracy(args.checkpoint, args.pairs, device)
+        if args.out:
+            with open(args.out, "w") as f:
+                json.dump(result, f, indent=2)
+            print(f"written to {args.out}")
         return
 
     with open(args.pairs) as f:

@@ -1,0 +1,39 @@
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  [ -d repos/HARP/.git ] || git clone https://github.com/UCLA-VAST/HARP.git repos/HARP
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_harp_seed789_block_moe_hidden256.pt cache/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/phase2
+  python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed789_block_moe_hidden256.pt --hidden 256 --block_moe --split_seed 789 --adapt \
+    --pairs ../../../notes/pragma_pairs_v18.json \
+    --out ../../../notes/delta_accuracy_adapt_blockmoe_seed789.json \
+    2>&1 | tee ../../../notes/delta_accuracy_adapt_blockmoe_seed789.log
+  cd ../../..
+  aws s3 cp notes/delta_accuracy_adapt_blockmoe_seed789.json s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_adapt_blockmoe_seed789.log s3://chip-design-phase1-699027953666/notes/ || true

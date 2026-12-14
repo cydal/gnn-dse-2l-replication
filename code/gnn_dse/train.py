@@ -11,6 +11,7 @@ import json
 import math
 import os
 import pickle
+import random
 import sys
 import time
 
@@ -20,12 +21,18 @@ import torch
 import torch.nn as nn
 from checkpoint_utils import atomic_save
 import torch.nn.functional as F
+from torch_geometric.data import Batch
 from torch_geometric.loader import DataLoader
 
 sys.path.insert(0, os.path.dirname(__file__))
 from dataset import REGRESSION_TARGETS, build_dataset, speedup_log2_to_perf
 from model import GNN_DSE_2L, HIDDEN
 import wandb_utils
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "phase2"))
+from delta_pairs_utils import load_train_only_delta_pairs  # noqa: E402
+
+DEFAULT_DELTA_PAIRS_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "notes", "pragma_pairs_v18.json")
 
 DATA_ROOT = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "data"
@@ -268,6 +275,30 @@ def joint_ema_step(model, ema_encoder, joint_aux, batch, device, use_amp=False, 
 
     total = regression_loss + ema_weight * byol_total + aux_weight * aux_loss
     return total, losses, out, {"byol": byol_total.item(), "aux": aux_loss.item()}
+
+
+def delta_consistency_loss(model, delta_pairs, train_dataset, device, batch_size, margin, use_amp=False):
+    """delta-consistency-training-spec.md: margin-based pairwise loss
+    directly penalizing wrong-sign predictions on known (Trans-kernel,
+    train-split-only -- see delta_pairs_utils) pragma-edit pairs. Reuses
+    train_dataset's own __getitem__ (the exact featurization path
+    regression_step's batches go through) for both endpoints, so this
+    isn't a second implementation that could silently diverge.
+
+    delta_loss = relu(margin - true_sign * (pred_to - pred_from)),
+    averaged over the sampled pairs. true_sign = +1 if true_delta>=0 else -1."""
+    sample = random.choices(delta_pairs, k=batch_size) if len(delta_pairs) < batch_size else random.sample(delta_pairs, batch_size)
+    from_batch = Batch.from_data_list([train_dataset[p["from_idx"]] for p in sample]).to(device)
+    to_batch = Batch.from_data_list([train_dataset[p["to_idx"]] for p in sample]).to(device)
+    true_sign = torch.tensor(
+        [1.0 if p["true_delta"] >= 0 else -1.0 for p in sample], device=device,
+    )
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        pred_from = _model_forward(model, from_batch)["perf"]
+        pred_to = _model_forward(model, to_batch)["perf"]
+        margin_term = margin - true_sign * (pred_to.float() - pred_from.float())
+        loss = F.relu(margin_term).mean()
+    return loss
 
 
 def classification_step(model, batch, device, use_amp=False):
@@ -534,6 +565,19 @@ def main():
         "kernels only. Off by default.",
     )
     ap.add_argument(
+        "--delta_loss_weight", type=float, default=0.0,
+        help="delta-consistency-training-spec.md: weight on a pairwise margin loss over "
+             "mined Trans-kernel, train-split-only pragma-edit pairs (see "
+             "delta_pairs_utils.load_train_only_delta_pairs), added to the regression loss "
+             "each training step. 0.0 (default) disables this entirely -- opt-in, isolated "
+             "to the plain baseline (no --structural_features/--decoupled_feature/etc, "
+             "--learned_embeddings, or --joint_*_weight) to avoid confounding an untested "
+             "training-objective change with an untested architecture change.",
+    )
+    ap.add_argument("--delta_margin", type=float, default=0.1, help="margin for the pairwise delta-consistency loss")
+    ap.add_argument("--delta_batch_size", type=int, default=32, help="pairs sampled per training step for the delta-consistency loss")
+    ap.add_argument("--delta_pairs_path", default=DEFAULT_DELTA_PAIRS_PATH)
+    ap.add_argument(
         "--decoupled_feature", choices=["critical_path", "ii_estimate"], default=None,
         help="Phase 1.5 (GUIDANCE.md 2026-12-14, item 1): inject the named structural "
         "feature via a DECOUPLED projection (model.GNN_DSE_2L_DecoupledStruct) instead "
@@ -576,6 +620,16 @@ def main():
             "assumes the fixed 158-col one-hot layout with nothing appended after "
             "btype, so extra columns would silently get dropped rather than fed to "
             "the model."
+        )
+    if args.delta_loss_weight > 0 and (
+        args.task != "regression" or args.structural_features or args.critical_path_feature
+        or args.ii_estimate_feature or args.decoupled_feature or args.learned_embeddings
+        or joint_vicreg or joint_ema or joint_sigreg
+    ):
+        raise ValueError(
+            "--delta_loss_weight > 0 is only supported on the plain regression baseline "
+            "(delta-consistency-training-spec.md tests the training objective in isolation "
+            "first, before combining with any architecture/feature change)."
         )
     if args.decoupled_feature and (
         args.structural_features or args.critical_path_feature or args.ii_estimate_feature
@@ -750,6 +804,14 @@ def main():
     else:
         print("LR schedule: none (fixed LR) -- only intended for faithful protocol replication, not new experiments")
 
+    delta_pairs = []
+    if args.delta_loss_weight > 0:
+        delta_pairs, _ = load_train_only_delta_pairs(args.delta_pairs_path, splits["train"].records)
+        print(f"delta-consistency training enabled: weight={args.delta_loss_weight} margin={args.delta_margin} "
+              f"batch_size={args.delta_batch_size} -- {len(delta_pairs)} Trans-kernel, train-split-only pairs loaded")
+        if not delta_pairs:
+            raise ValueError(f"--delta_loss_weight > 0 but no usable pairs found at {args.delta_pairs_path}")
+
     train_loader = to_loader(splits["train"], args.batch_size, shuffle=True)
     val_loader = to_loader(splits["val"], args.batch_size, shuffle=False)
     trans_test_loader = to_loader(splits["trans_test"], args.batch_size, shuffle=False)
@@ -829,6 +891,10 @@ def main():
                 )
             elif args.task == "regression":
                 loss, _, _ = regression_step(model, batch, device, use_amp=use_amp)
+                if delta_pairs:
+                    loss = loss + args.delta_loss_weight * delta_consistency_loss(
+                        model, delta_pairs, splits["train"], device, args.delta_batch_size, args.delta_margin, use_amp=use_amp,
+                    )
             else:
                 loss, _, _ = classification_step(model, batch, device, use_amp=use_amp)
             scaler.scale(loss).backward()

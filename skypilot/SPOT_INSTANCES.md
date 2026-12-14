@@ -128,6 +128,37 @@ Launch command pattern (unchanged): `sky launch -c <cluster> skypilot/<yaml>.yam
 
 **Status 2026-12-14: all 8 SUCCEEDED, raw files downloaded, magnitude-stratification run.** Result (pooled across all 8, quartiles by |true_delta|): Trans sign-match rises sharply with magnitude (0.51 → 0.91 top quartile) — real, strong, structure-dependent capability on seen kernels. Ind sign-match stays flat and low across all quartiles (0.53 → 0.66 top quartile), **never clearing the 0.678 trivial-baseline floor even for the largest/most consequential edits**. See finding #9 in `../phase1.5-findings-catalog.md` for the full writeup. All 8 clusters can be torn down now (`sky down -y <cluster>` for each) — nothing further needed from them.
 
+---
+
+### Few-shot-adapted delta-accuracy check (2026-12-14)
+
+Closes a real protocol gap: the project's absolute-accuracy Ind numbers are reported AFTER a per-kernel few-shot adaptation step (finding #1), but every delta-accuracy number so far (finding #9) was strictly zero-shot (raw `best_state`, no adaptation). This reuses `eval_utils.fine_tune` (same 20-point/10-mini-epoch/5-repeat budget) to check whether a little real adaptation data from an unseen kernel also unlocks pragma-edit-direction prediction for it -- new `--adapt` mode on both eval scripts (`adapt_and_evaluate_delta_accuracy`), reusing all 8 already-trained checkpoints, no new training needed.
+
+| cluster | YAML | checkpoint (already exists, no training) |
+|---|---|---|
+| `delta-adapt-baseline-seed123` | `delta_adapt_baseline_seed123.yaml` | `notes/best_model_regression_seed123.pt` |
+| `delta-adapt-baseline-seed456` | `delta_adapt_baseline_seed456.yaml` | `notes/best_model_regression_seed456.pt` |
+| `delta-adapt-harp-seed123` | `delta_adapt_harp_seed123.yaml` | `cache/ckpt_harp_seed123_harp_gaeT_hidden256.pt` |
+| `delta-adapt-harp-seed456` | `delta_adapt_harp_seed456.yaml` | `cache/ckpt_harp_seed456_harp_gaeT_hidden256.pt` |
+| `delta-adapt-harp-seed789` | `delta_adapt_harp_seed789.yaml` | `cache/ckpt_harp_seed789_harp_gaeT_hidden256.pt` |
+| `delta-adapt-blockmoe-seed123` | `delta_adapt_blockmoe_seed123.yaml` | `cache/ckpt_harp_seed123_block_moe_hidden256.pt` |
+| `delta-adapt-blockmoe-seed456` | `delta_adapt_blockmoe_seed456.yaml` | `cache/ckpt_harp_seed456_block_moe_hidden256.pt` |
+| `delta-adapt-blockmoe-seed789` | `delta_adapt_blockmoe_seed789.yaml` | `cache/ckpt_harp_seed789_block_moe_hidden256.pt` |
+
+Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Quick, inference+light-fine-tuning only (no full training) -- expect minutes, like the raw-dump sweep. Output: `notes/delta_accuracy_adapt_<name>.json` (per-kernel before/after-adaptation sign-match on the fixed 30% holdout) + matching `.log`.
+
+### Delta-consistency training objective, baseline-only first stage (2026-12-14)
+
+`delta-consistency-training-spec.md`'s core experiment: `train.py --delta_loss_weight 1.0 --delta_margin 0.1 --delta_batch_size 32 --run_tag delta_consistency` adds a pairwise margin loss over mined Trans-kernel, train-split-only pragma pairs (see `code/gnn_dse/phase2/delta_pairs_utils.py`) to the plain baseline's regression loss. **Isolated to the baseline architecture only** (train.py raises if combined with any other feature/architecture flag) -- confounding an untested training-objective change with an untested architecture change would make a negative result uninterpretable. `--run_tag delta_consistency` is mandatory, not cosmetic: it keeps this checkpoint from colliding with the existing untagged baseline checkpoints (the exact checkpoint-identity bug already found once -- see the seed123 correction above).
+
+| cluster | YAML | checkpoint (new, from scratch) |
+|---|---|---|
+| `delta-consistency-baseline-seed123` | `delta_consistency_baseline_seed123.yaml` | `cache/ckpt_regression_seed123_delta_consistency.pt` |
+| `delta-consistency-baseline-seed456` | `delta_consistency_baseline_seed456.yaml` | `cache/ckpt_regression_seed456_delta_consistency.pt` |
+| `delta-consistency-baseline-seed789` | `delta_consistency_baseline_seed789.yaml` | `cache/ckpt_regression_seed789_delta_consistency.pt` |
+
+Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Full training run (1000 epochs, same budget as every other baseline run), periodic S3 checkpoint sync included -- expect hours, not minutes. Success criterion stated in advance (not post-hoc): does Ind sign-match on `eval_delta_accuracy.py --checkpoint notes/best_model_regression_seed{N}_delta_consistency_selected_by_val.pt` beat the 0.678 trivial-baseline floor (finding #9), not just 0.5 chance -- and does absolute Ind RMSE regress as a tradeoff (report both regardless of outcome).
+
 *(Add new entries below this line as new jobs are launched.)*
 
 ---
@@ -155,3 +186,9 @@ YAMLs live in `chip_design/eda-gym/skypilot/` (separate repo dir; same sky CLI/v
 - Output: `s3://chip-design-phase1-699027953666/edagym/data/{synth,pnr,gowin}/c1_*.jsonl.gz` (rows) + `synth_states/`, `pnr_states/` (state blobs). A stage is DONE when all chunks exist; a cluster that vanished while chunks are missing = preempted -> rerun the launch command. (Check S3 before assuming, per the seed789 lesson.)
 - Status: launched.
 - **eda-gym note (2026-12-14)**: AWS spot vCPU quota allows only ~6 concurrent 16-vCPU clusters (`MaxSpotInstanceCountExceeded` on the 7th). `launch.sh` now launches sequentially and reports quota failures; just rerun when another cluster has finished. Clusters in eu-west-3a were reclaimed several times; relaunch is always safe.
+
+- **eda-gym status 2026-12-14**: all stages complete except synth chunk 29 (`gen_fifo_004`, huge AIG; still unfinished after hours). Its on-demand cluster `edagym-synth-1` was torn down; no eda-gym clusters are running. To retry that chunk: `sky launch -c edagym-synth-1 skypilot/stage_small_ondemand.yaml --env STAGE=synth --env WORKER=1 --env N_WORKERS=2 -y -d -i 10 --down` (from chip_design/eda-gym; consider giving huge designs a smaller plan first).
+
+### eda-gym batch 2 (2026-12-14): high-util designs, tight-timing configs, 7-seed noise subset, extra Gowin
+- **Launch/resume (same command)**: `cd chip_design/eda-gym && skypilot/launch.sh pnr2 4 && skypilot/launch.sh gowin2 1 && skypilot/launch.sh noise 1`
+- Clusters `edagym-pnr2-{0..3}`, `edagym-gowin2-0`, `edagym-noise-0`; output `s3://.../edagym/data/{pnr2,gowin2,noise}/` + `{pnr2,gowin2,noise}_states/`. Task counts: pnr2=385, gowin2=74, noise=48 chunks. Corpus validation of new candidates is done (`corpus/` chunks 157..198).

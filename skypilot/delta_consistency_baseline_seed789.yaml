@@ -1,0 +1,67 @@
+# delta-consistency-training-spec.md: baseline-only (no architecture
+# change) test of a pairwise margin loss on mined Trans-kernel,
+# train-split-only pragma-edit pairs, added to the regression loss.
+# Success criterion stated in advance: does this beat the 0.678
+# trivial-baseline floor on Ind sign-match (finding #9), not just 0.5
+# chance? --run_tag delta_consistency keeps this checkpoint from
+# colliding with the existing untagged baseline checkpoints (the exact
+# checkpoint-identity bug already found once this project -- see
+# SPOT_INSTANCES.md's seed789 correction).
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed789_delta_consistency.pt cache/ || true
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse
+
+  ( while true; do
+      sleep 180
+      aws s3 cp ../../cache/ckpt_regression_seed789_delta_consistency.pt \
+        s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed789_delta_consistency.pt --quiet 2>/dev/null || true
+    done ) &
+  SYNC_PID=$!
+
+  python train.py \
+    --task regression --split_seed 789 --epochs 1000 \
+    --delta_loss_weight 1.0 --delta_margin 0.1 --delta_batch_size 32 \
+    --run_tag delta_consistency --eval_adaptation --no_wandb \
+    --out ../../notes/results_delta_consistency_seed789.json \
+    2>&1 | tee ../../notes/train_delta_consistency_seed789.log
+
+  kill $SYNC_PID 2>/dev/null || true
+
+  cd ../../
+  aws s3 cp cache/ckpt_regression_seed789_delta_consistency.pt \
+    s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed789_delta_consistency.pt
+  aws s3 cp notes/best_model_regression_seed789_delta_consistency_selected_by_val.pt \
+    s3://chip-design-phase1-699027953666/notes/best_model_regression_seed789_delta_consistency_selected_by_val.pt
+  aws s3 cp notes/results_delta_consistency_seed789.json \
+    s3://chip-design-phase1-699027953666/notes/results_delta_consistency_seed789.json
+  aws s3 cp notes/train_delta_consistency_seed789.log \
+    s3://chip-design-phase1-699027953666/notes/train_delta_consistency_seed789.log
