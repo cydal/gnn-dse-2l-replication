@@ -230,7 +230,7 @@ def predict_perf_log2(model, data, device, needs_struct):
     return out["perf"].item()
 
 
-def evaluate_kernel(kernel, pairs, model, assets, encoders, device, needs_struct):
+def evaluate_kernel(kernel, pairs, model, assets, encoders, device, needs_struct, is_ind):
     """Returns list of per-pair dicts with predicted + true deltas."""
     records = build_records_for_kernel(HLSYN_DESIGNS_DIR, kernel, task="regression")
     by_key = {point_key(r.point): r for r in records}
@@ -250,11 +250,13 @@ def evaluate_kernel(kernel, pairs, model, assets, encoders, device, needs_struct
         if true_delta is None:
             continue
         results.append({
+            "kernel": kernel,
             "pragma_dim": pair["pragma_dim"],
             "pred_delta": pred_delta,
             "true_delta": true_delta,
             "sign_match": (pred_delta >= 0) == (true_delta >= 0),
             "abs_rel_error": abs(pred_delta - true_delta) / (abs(true_delta) + 1e-6),
+            "is_ind": is_ind,
         })
     return results
 
@@ -282,6 +284,11 @@ def main():
     ap.add_argument("--pairs", default=DEFAULT_PAIRS_PATH)
     ap.add_argument("--out", default=None)
     ap.add_argument(
+        "--dump_raw", default=None,
+        help="also write every per-pair result (not just aggregated summaries) to this path, as "
+             "{'raw_pairs': [...]} -- needed for magnitude-stratified analysis (analyze_delta_results.py).",
+    )
+    ap.add_argument(
         "--validate", action="store_true",
         help="cross-check this script's feature construction against the trusted LazyDesignPointDataset "
              "pipeline on the official Trans split before running any delta-accuracy evaluation. Exits "
@@ -307,9 +314,10 @@ def main():
         pairs = kernel_data["pairs"]
         if kernel not in graph_assets or not pairs:
             continue
-        results = evaluate_kernel(kernel, pairs, model, graph_assets[kernel], encoders, device, needs_struct)
+        is_ind = kernel in IND_TEST_KERNELS
+        results = evaluate_kernel(kernel, pairs, model, graph_assets[kernel], encoders, device, needs_struct, is_ind)
         per_kernel_summary[kernel] = summarize(results, kernel)
-        if kernel in IND_TEST_KERNELS:
+        if is_ind:
             ind_results.extend(results)
         else:
             trans_results.extend(results)
@@ -325,6 +333,11 @@ def main():
                 "per_kernel": per_kernel_summary,
             }, f, indent=2)
         print(f"written to {args.out}")
+
+    if args.dump_raw:
+        with open(args.dump_raw, "w") as f:
+            json.dump({"raw_pairs": trans_results + ind_results}, f)
+        print(f"raw per-pair results written to {args.dump_raw}")
 
 
 if __name__ == "__main__":

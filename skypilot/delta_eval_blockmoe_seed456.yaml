@@ -36,8 +36,10 @@ run: |
   python eval_delta_accuracy_harp.py --checkpoint ../../../cache/ckpt_harp_seed456_block_moe_hidden256.pt --hidden 256 --block_moe --split_seed 456 \
     --pairs ../../../notes/pragma_pairs_v18.json \
     --out ../../../notes/delta_accuracy_blockmoe_seed456.json \
+    --dump_raw ../../../notes/delta_accuracy_raw_blockmoe_seed456.json \
     2>&1 | tee ../../../notes/delta_accuracy_eval_blockmoe_seed456.log
   cd ../../..
   aws s3 cp notes/delta_accuracy_validate_blockmoe_seed456.log s3://chip-design-phase1-699027953666/notes/ || true
   aws s3 cp notes/delta_accuracy_eval_blockmoe_seed456.log s3://chip-design-phase1-699027953666/notes/ || true
   aws s3 cp notes/delta_accuracy_blockmoe_seed456.json s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_raw_blockmoe_seed456.json s3://chip-design-phase1-699027953666/notes/ || true

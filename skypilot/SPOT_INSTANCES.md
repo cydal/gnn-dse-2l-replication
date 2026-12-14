@@ -104,3 +104,52 @@ Launch command pattern: `sky launch -c <cluster> skypilot/<yaml> -y -d`. All are
 **Not yet covered by this sweep**: HARP+II-estimate (only a 20-epoch smoke-test checkpoint exists, `ckpt_harp_seed123_harp_ii_estimate_smoke.pt` — not a real trained model, don't evaluate delta-accuracy on it yet; would need a full multi-seed training run first, same as block-MoE got).
 
 *(Add new entries below this line as new jobs are launched. Each entry should have: YAML path, launch command, purpose, and current status. **Before assuming a cluster-not-found means preempted, check whether its results file already exists on S3** — see the seed789 correction above. **Before trusting any checkpoint found by filename alone, confirm it with --validate or its own sidecar files** — see the seed123 checkpoint-identity correction above.)*
+
+---
+
+### Delta-accuracy sweep relaunch with `--dump_raw` (2026-12-14)
+
+**Trivial-baseline control already run (no relaunch needed, pure stdlib, local)**: `code/gnn_dse/phase2/analyze_delta_results.py --trivial_baseline --pairs notes/pragma_pairs_v18.json` — result: a context-free constant-sign guess scores 0.595 (Trans) / 0.678 (Ind) from base-rate imbalance alone. Every evaluated model clears this on Trans but NOT on Ind (see finding #9 in `../phase1.5-findings-catalog.md`, corrected 2026-12-14). This is the real headline now, not the raw vs-0.5-chance numbers.
+
+Same 8 clusters/YAMLs as the sweep above, relaunched with the same command (all idempotent) after adding `--dump_raw` to `eval_delta_accuracy.py`/`eval_delta_accuracy_harp.py` (writes per-pair raw results, not just aggregated summaries) and patching all 8 YAMLs to pass it and sync the raw file to S3. Needed for the magnitude-stratified sign-match analysis (does accuracy rise for large/consequential pragma edits vs. stay flat because it's dominated by near-zero-true-delta pairs) — `analyze_delta_results.py --magnitude_stratify --raw_results <files>` once downloaded.
+
+| cluster | raw output (S3 `notes/`) |
+|---|---|
+| `delta-accuracy-baseline-validated` | `delta_accuracy_raw_baseline_seed123_CORRECTED.json` |
+| `delta-eval-baseline-seed456` | `delta_accuracy_raw_baseline_seed456.json` |
+| `delta-eval-harp-seed123` | `delta_accuracy_raw_harp_seed123.json` |
+| `delta-eval-harp-seed456` | `delta_accuracy_raw_harp_seed456.json` |
+| `delta-eval-harp-seed789` | `delta_accuracy_raw_harp_seed789.json` |
+| `delta-eval-blockmoe-seed123` | `delta_accuracy_raw_blockmoe_seed123.json` |
+| `delta-eval-blockmoe-seed456` | `delta_accuracy_raw_blockmoe_seed456.json` |
+| `delta-eval-blockmoe-seed789` | `delta_accuracy_raw_blockmoe_seed789.json` |
+
+Launch command pattern (unchanged): `sky launch -c <cluster> skypilot/<yaml>.yaml -y -d`. Quick inference-only jobs, minutes not hours. Download all 8 raw files, then run `analyze_delta_results.py --magnitude_stratify --raw_results notes/delta_accuracy_raw_*.json` once collected.
+
+*(Add new entries below this line as new jobs are launched.)*
+
+---
+
+## eda-gym (chip_design/eda-gym) — Track 1 FPGA world-model project
+
+YAMLs live in `chip_design/eda-gym/skypilot/` (separate repo dir; same sky CLI/venv). S3 prefix: `s3://chip-design-phase1-699027953666/edagym/`. Tools: pinned OSS CAD Suite 2026-12-12 (image_tag `eda-gym:v0.1`), installed in `setup:`.
+
+### edagym-spikes
+- **YAML**: `chip_design/eda-gym/skypilot/spikes.yaml`
+- **Launch**: `cd chip_design/eda-gym && sky launch -c edagym-spikes skypilot/spikes.yaml -y -d` (stateless; re-run is safe)
+- **Purpose**: milestone-1 spikes S1 (AIG→synth), S2 (nextpnr hooks / resume), S3 (timing), S5 probe (is openXC7 in suite). Results: `edagym/spikes/`.
+- **Status 2026-12-13**: SUCCEEDED, spikes done (see chip_design/eda-gym/SPIKES.md); cluster torn down.
+
+### edagym-corpus
+- **YAML**: `chip_design/eda-gym/skypilot/corpus.yaml`
+- **Launch/resume (same command)**: `cd chip_design/eda-gym && sky launch -c edagym-corpus skypilot/corpus.yaml -y -d`
+- **Purpose**: milestone-2 corpus build/validation (lint, sim, yosys synth stats on ice40+ecp5). Output chunks: `edagym/data/corpus/`; manifest: `edagym/data/manifest/corpus_manifest.json`.
+- **Status 2026-12-13**: done except 1 chunk of two oversized generated designs (synth timeouts, would not fit anyway). Cluster torn down. A relaunch just retries that chunk.
+
+### eda-gym milestone-3 data generation (2026-12-13)
+- **Launch/resume (SAME command; running clusters are skipped, missing/reclaimed ones relaunched and continue from S3 chunk state)**:
+  `cd chip_design/eda-gym && skypilot/launch.sh synth 2 && skypilot/launch.sh pnr 4 && skypilot/launch.sh gowin 1`
+- Clusters: `edagym-synth-{0,1}`, `edagym-pnr-{0..3}`, `edagym-gowin-0` (16-vCPU m6i spot, auto-down after 10 min idle). YAML: `chip_design/eda-gym/skypilot/stage.yaml`.
+- Output: `s3://chip-design-phase1-699027953666/edagym/data/{synth,pnr,gowin}/c1_*.jsonl.gz` (rows) + `synth_states/`, `pnr_states/` (state blobs). A stage is DONE when all chunks exist; a cluster that vanished while chunks are missing = preempted -> rerun the launch command. (Check S3 before assuming, per the seed789 lesson.)
+- Status: launched.
+- **eda-gym note (2026-12-14)**: AWS spot vCPU quota allows only ~6 concurrent 16-vCPU clusters (`MaxSpotInstanceCountExceeded` on the 7th). `launch.sh` now launches sequentially and reports quota failures; just rerun when another cluster has finished. Clusters in eu-west-3a were reclaimed several times; relaunch is always safe.

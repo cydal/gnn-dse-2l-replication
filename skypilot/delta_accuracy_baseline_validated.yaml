@@ -51,6 +51,7 @@ run: |
     --checkpoint ../../../cache/best_model_regression_seed123.pt \
     --pairs ../../../notes/pragma_pairs_v18.json \
     --out ../../../notes/delta_accuracy_baseline_seed123_CORRECTED.json \
+    --dump_raw ../../../notes/delta_accuracy_raw_baseline_seed123_CORRECTED.json \
     2>&1 | tee ../../../notes/delta_accuracy_eval_seed123_CORRECTED.log
   cd ../../..
   aws s3 cp notes/delta_accuracy_validate_seed123.log \
@@ -59,3 +60,4 @@ run: |
     s3://chip-design-phase1-699027953666/notes/delta_accuracy_eval_seed123_CORRECTED.log || true
   aws s3 cp notes/delta_accuracy_baseline_seed123_CORRECTED.json \
     s3://chip-design-phase1-699027953666/notes/delta_accuracy_baseline_seed123_CORRECTED.json || true
+  aws s3 cp notes/delta_accuracy_raw_baseline_seed123_CORRECTED.json s3://chip-design-phase1-699027953666/notes/ || true
