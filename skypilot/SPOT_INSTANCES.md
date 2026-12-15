@@ -165,6 +165,8 @@ Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Quick, inference+light-
 
 Launch: `sky launch -c <cluster> skypilot/<yaml> -y -d`. Full training run (1000 epochs, same budget as every other baseline run), periodic S3 checkpoint sync included -- expect hours, not minutes. Success criterion stated in advance (not post-hoc): does Ind sign-match on `eval_delta_accuracy.py --checkpoint notes/best_model_regression_seed{N}_delta_consistency_selected_by_val.pt` beat the 0.678 trivial-baseline floor (finding #9), not just 0.5 chance -- and does absolute Ind RMSE regress as a tradeoff (report both regardless of outcome).
 
+**Status 2026-12-15 ~02:40 UTC: seed123 and seed456 both SUCCEEDED (early-stopped epoch ~450-480).** Evaluated with new `delta_consistency_eval_seed{123,456}.yaml` (validated via `--validate`, exact RMSE match both). Result: Trans sign-match 0.826/0.849 (way above both the plain baseline's 0.69 and the 0.595 trivial floor), Ind sign-match 0.670/0.671 (substantially above the plain baseline's 0.610 mean, but just short of the 0.678 trivial floor). Absolute accuracy unaffected (after-adapt Ind macro 1.81/1.71 vs. canonical 1.743). Full writeup: finding #10, `../phase1.5-findings-catalog.md` -- **marked preliminary pending seed789**. seed789 preempted again (checkpoint on S3 as of 03:08, no results yet -- routine spot churn, relaunched with the same command).
+
 *(Add new entries below this line as new jobs are launched.)*
 
 ---
