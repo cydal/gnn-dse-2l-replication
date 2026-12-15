@@ -1,0 +1,45 @@
+# Evaluate the delta-consistency-trained baseline (seed123) on delta-accuracy:
+# does the pairwise margin loss actually beat the 0.678 trivial-baseline
+# floor on Ind sign-match (finding #9), not just absolute accuracy?
+
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/best_model_regression_seed123_delta_consistency_selected_by_val.pt cache/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  cd code/gnn_dse/phase2
+  python eval_delta_accuracy.py --checkpoint ../../../cache/best_model_regression_seed123_delta_consistency_selected_by_val.pt --validate \
+    2>&1 | tee ../../../notes/delta_accuracy_validate_delta_consistency_seed123.log
+  python eval_delta_accuracy.py --checkpoint ../../../cache/best_model_regression_seed123_delta_consistency_selected_by_val.pt \
+    --pairs ../../../notes/pragma_pairs_v18.json \
+    --out ../../../notes/delta_accuracy_delta_consistency_seed123.json \
+    2>&1 | tee ../../../notes/delta_accuracy_eval_delta_consistency_seed123.log
+  cd ../../..
+  aws s3 cp notes/delta_accuracy_validate_delta_consistency_seed123.log s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_eval_delta_consistency_seed123.log s3://chip-design-phase1-699027953666/notes/ || true
+  aws s3 cp notes/delta_accuracy_delta_consistency_seed123.json s3://chip-design-phase1-699027953666/notes/ || true
