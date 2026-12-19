@@ -236,3 +236,14 @@ YAMLs live in `chip_design/eda-gym/skypilot/` (separate repo dir; same sky CLI/v
 - relaunch 2026-12-18 after fixes (huggingface_hub pin, 17 lsils designs' state artefacts withheld): same command as above; cluster edagym-hfrelease; private repo FlowStateResearch/flowtraj-fpga.
 - 2026-12-18: first relaunch's spot instance reclaimed mid-fetch (nothing uploaded); relaunched ON-DEMAND (same command + --no-use-spot) per the quick-reclaim rule. Tear down by name: sky down edagym-hfrelease -y.
 - 2026-12-19 LaTeX box (on-demand) for arXiv wording rebuild; torn down by name after.
+
+## hls-intervention paper: LKO-CV + ADAPT-456/MAG-DC (2026-12-19; prereg paper/prereg/LKO-CV.md; owner-approved spend ~$2-4)
+| cluster | yaml | purpose | S3 outputs |
+|---|---|---|---|
+| `lko-adapt456-magdc` | `lko_adapt456_magdc.yaml` | baseline seed456 after-adaptation (adapt_hlsyn_protocol.py) + raw delta dumps for 3 delta-consistency ckpts | `notes/adapt_protocol_baseline_seed456.json`, `notes/delta_accuracy_raw_delta_consistency_seed{123,456,789}.json` |
+| `lko-cv-fold-b` | `lko_cv_fold_B.yaml` | plain baseline trained with kernels 2mm,aes,atax,gemver-medium,spmv-crs,symm held out (GNN_DSE_IND_KERNELS), then delta eval | `cache/ckpt_regression_seed123_lko_B.pt`, `notes/*lko_B*` |
+| `lko-cv-fold-c` | `lko_cv_fold_C.yaml` | held out 3mm,adi,doitgen,gemver,spmv-ellpack,trmm | `notes/*lko_C*` |
+| `lko-cv-fold-d` | `lko_cv_fold_D.yaml` | held out bicg-medium,correlation,gesummv,gesummv-medium,mvt-medium,syrk | `notes/*lko_D*` |
+Same command starts and resumes (periodic S3 ckpt sync). Fold B canary confirmed override works (ind_test=1483 vs original 1479). All clusters `-i 15 --down`; tear down by name.
+
+**LKO-CV status 2026-12-19 ~04:20 UTC: COMPLETE.** lko-adapt456-magdc (relaunched once; first launch died with the shell that started it), lko-cv-fold-b/c SUCCEEDED, lko-cv-fold-d preempted once and relaunched (resumed from S3 ckpt). All clusters down. Est. cost ~$1.5-2. Lesson: launch each `sky launch` from its own run_in_background call, not a shell `&` inside one call; `aws s3 cp --quiet` can hide a failed download (verify file sizes). Results: paper/lko_cv_analysis_output.txt.
