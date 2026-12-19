@@ -53,7 +53,7 @@ def main():
     print("\n" + "=" * 60)
     print(f"before_adaptation macro: {results['before_adaptation_macro']:.4f}")
     print(f"after_adaptation macro: {results['after_adaptation_macro']:.4f}")
-    print(f"paper's reported after-adaptation number: 2.659")
+    print("HLSyn paper Table 5 GNN-DSE-2L: zero-shot Ind 2.6587, Ind Adapt 1.6231 (compare after-adaptation to 1.6231)")
 
     out_path = args.out or (args.checkpoint + ".adapt_protocol.json")
     with open(out_path, "w") as f:

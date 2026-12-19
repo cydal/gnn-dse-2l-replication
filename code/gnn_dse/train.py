@@ -25,7 +25,7 @@ from torch_geometric.data import Batch
 from torch_geometric.loader import DataLoader
 
 sys.path.insert(0, os.path.dirname(__file__))
-from dataset import REGRESSION_TARGETS, build_dataset, speedup_log2_to_perf
+from dataset import REGRESSION_TARGETS, IND_OVERRIDE_TAG, build_dataset, speedup_log2_to_perf
 from model import GNN_DSE_2L, HIDDEN
 import wandb_utils
 
@@ -67,7 +67,7 @@ def load_or_build_dataset(
     cache_path = os.path.join(
         CACHE_DIR,
         f"splits_{task}_seed{split_seed}{tag_suffix}{aux_suffix}{struct_suffix}{numnorm_suffix}"
-        f"{typededge_suffix}{cp_suffix}{ii_suffix}{decoupled_suffix}.pkl",
+        f"{typededge_suffix}{cp_suffix}{ii_suffix}{decoupled_suffix}{IND_OVERRIDE_TAG}.pkl",
     )
     if os.path.exists(cache_path) and not force_regen:
         with open(cache_path, "rb") as f:

@@ -24,6 +24,9 @@ import json
 IND_TEST_KERNELS = {
     "stencil-3d", "doitgen-red", "gemm-ncubed", "fdtd-2d", "jacobi-2d", "trmm-opt",
 }
+import os as _os
+if _os.environ.get("GNN_DSE_IND_KERNELS"):  # LKO-CV override, same convention as dataset.py
+    IND_TEST_KERNELS = {k for k in _os.environ["GNN_DSE_IND_KERNELS"].split(",") if k}
 
 
 def trivial_baseline_report(pairs_path):

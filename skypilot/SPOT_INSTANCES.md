@@ -204,3 +204,35 @@ YAMLs live in `chip_design/eda-gym/skypilot/` (separate repo dir; same sky CLI/v
 ### eda-gym batch 2 (2026-12-14): high-util designs, tight-timing configs, 7-seed noise subset, extra Gowin
 - **Launch/resume (same command)**: `cd chip_design/eda-gym && skypilot/launch.sh pnr2 4 && skypilot/launch.sh gowin2 1 && skypilot/launch.sh noise 1`
 - Clusters `edagym-pnr2-{0..3}`, `edagym-gowin2-0`, `edagym-noise-0`; output `s3://.../edagym/data/{pnr2,gowin2,noise}/` + `{pnr2,gowin2,noise}_states/`. Task counts: pnr2=385, gowin2=74, noise=48 chunks. Corpus validation of new candidates is done (`corpus/` chunks 157..198).
+
+### eda-gym milestones 4-5 (2026-12-15/16): baselines, GNN, world-model experiments
+- **Launch/resume (SAME command; one result object per config in S3, finished configs are skipped, runs checkpoint to S3 every 500 steps)**:
+  `cd chip_design/eda-gym && SPOTFLAG=--no-use-spot skypilot/launch_wm.sh <grid> <steps> <n_workers>` (e.g. `v1 2000 3`; omit SPOTFLAG for spot). GNN/baselines: `sky launch skypilot/gnn.yaml` / `baseline.yaml`.
+- Clusters: `edagym-wm-<grid>-<i>` (g4dn.xlarge T4, 15-min idle auto-down). Outputs: `s3://chip-design-phase1-699027953666/edagym/data/wm/{results,ckpt,emb}/` and `baselines/`.
+- Status 2026-12-16: grids pilot, pilot2 (spot, 3 of 4 runs reclaimed once and rerun) and v1 (on-demand) finished; all `edagym-*` clusters torn down by name. Use on-demand for runs over ~20 min. Never `sky down -a` (shared account).
+- **eda-gym v2 grid (2026-12-16)**: `SPOTFLAG=--no-use-spot skypilot/launch_wm.sh v2 2000 4` (clusters `edagym-wm-v2-{0..3}`, on-demand T4, 12 configs, ~1.5 h). Results `.../wm/results/v2/`, final weights `wm/final/v2/`. Same command resumes.
+- **eda-gym v3 grid (2026-12-16)**: `SPOTFLAG=--no-use-spot skypilot/launch_wm.sh v3 2000 3` (clusters `edagym-wm-v3-{0..2}`, on-demand T4, 9 configs, ~1.5 h). Results `.../wm/results/v3/`. Same command resumes. Tear down by name: `sky down edagym-wm-v3-0 edagym-wm-v3-1 edagym-wm-v3-2 -y`.
+- **eda-gym recipe probe (2026-12-16)**: `sky launch -c edagym-diag-recipe skypilot/recipe_probe.yaml -y -d -i 15 --down` (on-demand 8+ vCPU, ~30-60 min). Output `s3://.../edagym/data/diag/recipe_probe.json`. Tear down by name: `sky down edagym-diag-recipe -y`.
+- **eda-gym recipes (2026-12-17)**: `cd chip_design/eda-gym && skypilot/launch_recipes.sh 3` (spot, `edagym-recipes-{0..2}`, 8+ vCPU, one S3 chunk per design in `s3://.../edagym/data/recipes/`; same command resumes; add `SPOTFLAG=--no-use-spot` for on-demand). Tear down by name: `sky down edagym-recipes-0 edagym-recipes-1 edagym-recipes-2 -y`.
+- **eda-gym recipes status 2026-12-17**: stopped by the user at about 40 of 76 design chunks because the interim result already decides the question (see MILESTONE5_PLAN.md progress report 7); `edagym-recipes-{0..2}` torn down by name. Same launch command resumes the remaining chunks if ever wanted.
+
+### eda-gym paper experiment B graph arms (2026-12-17, Analyst; owner-approved synthesis-only graph + SIGReg arms)
+- **Launch/resume (SAME command)**: `cd chip_design/paper/cloud/synthgraph && EDAGYM_STORE=s3://chip-design-phase1-699027953666/edagym/data ./launch.sh 0` (which runs `sky launch -c edagym-synthgraph-0 synthgraph.yaml --env EDAGYM_STORE=... --env RUN=run1 -y -d -i 15 --down`; on-demand T4 g4dn.xlarge; YAML copied from eda-gym skypilot/wm.yaml).
+- Cluster: `edagym-synthgraph-0`. Output (new prefix only, never overwrites): `s3://chip-design-phase1-699027953666/edagym/data/paper_synth/run1/` (sel_*.json, final_*.json, log_*.txt); inputs `paper_synth/graphs0.npz`. Test smoke objects in `paper_synth/smoketest/`.
+- Teardown by name: `sky down edagym-synthgraph-0 -y` (NEVER `sky down -a`). Estimated cost $1.6-3.2 (worst case $4.8).
+
+### eda-gym paper LaTeX compile box (2026-12-17, orchestrator; owner asked for a cloud box instead of local TeX)
+- Launch: `sky launch -c edagym-latex paper-pipeline/tools/latex_box/latex.yaml -y -d -i 30 --down` (spot, 2+ vCPU, 30-min idle autodown; installs texlive + TMLR style). Compile with `paper-pipeline/tools/latex_box/compile.sh edagym-latex <tex_dir> <main>`. No S3 output. Est. cost <$0.10/hour. Tear down by name: `sky down edagym-latex -y` (NEVER `sky down -a`).
+- **eda-gym synthgraph status 2026-12-18**: run complete (`paper_synth/run1/`, 31 result JSONs + log); `edagym-synthgraph-0` torn down by name; about 8.3 h on-demand T4, about $4.4. No eda-gym clusters running.
+- eda-gym LaTeX box relaunched 2026-12-18 for draft compile (same command as above; tear down by name `sky down edagym-latex -y`, autodown 30 min idle).
+- LaTeX box relaunched on-demand 2026-12-18 after spot reclaim right after launch (rule: quick reclaim -> on-demand). Tear down by name: sky down edagym-latex -y
+- eda-gym LaTeX box relaunched on-demand 2026-12-18 for arXiv-version compile test (arxiv/); tear down by name: sky down edagym-latex -y
+- FlowTraj-FPGA rename pass: LaTeX box edagym-latex relaunched on-demand 2026-12-18 to recompile arxiv/ and tex/; torn down by name: sky down edagym-latex -y
+
+### FlowTraj-FPGA dataset upload to Hugging Face (2026-12-18, orchestrator; owner-approved, PRIVATE repo)
+- Launch (token from the launching shell only, never in a file): `cd chip_design/paper/release/hf && FLOWTRAJ_STORE=... FLOWTRAJ_SCRUB=... HF_TOKEN=... bash launch.sh` -> cluster `edagym-hfrelease` (spot, m6i.large, us-east-1, `-i 30 --down`; same command resumes; add `--no-use-spot` if reclaimed). Output: private HF dataset repo `FlowStateResearch/flowtraj-fpga`; S3 data untouched (read-only). Est. < $1. Tear down by name: `sky down edagym-hfrelease -y` (NEVER `sky down -a`).
+- edagym-latex (on-demand, --no-use-spot, -i 30 --down; 2026-12-18, release engineer): LaTeX compile of paper tex/ and arxiv/; torn down by name after use.
+- LaTeX box relaunched on-demand 2026-12-18 for arXiv author-block rebuild; torn down after.
+- relaunch 2026-12-18 after fixes (huggingface_hub pin, 17 lsils designs' state artefacts withheld): same command as above; cluster edagym-hfrelease; private repo FlowStateResearch/flowtraj-fpga.
+- 2026-12-18: first relaunch's spot instance reclaimed mid-fetch (nothing uploaded); relaunched ON-DEMAND (same command + --no-use-spot) per the quick-reclaim rule. Tear down by name: sky down edagym-hfrelease -y.
+- 2026-12-19 LaTeX box (on-demand) for arXiv wording rebuild; torn down by name after.

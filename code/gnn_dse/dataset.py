@@ -31,6 +31,7 @@ all ~9-28k design points blew past this machine's 18GB of RAM (multi-GB
 pickles, swapping to a crawl) -- lazy construction keeps resident memory
 to a few tens of MB regardless of dataset size.
 """
+import hashlib
 import json
 import os
 import random
@@ -60,6 +61,13 @@ IND_TEST_KERNELS = [
     "jacobi-2d",
     "trmm-opt",
 ]
+# LKO-CV: GNN_DSE_IND_KERNELS=a,b,c overrides the held-out set (default = HLSyn's). Callers that cache
+# splits must key the cache on IND_OVERRIDE_TAG (see train.load_or_build_dataset).
+_ind_env = os.environ.get("GNN_DSE_IND_KERNELS")
+IND_OVERRIDE_TAG = ""
+if _ind_env:
+    IND_TEST_KERNELS = [k for k in _ind_env.split(",") if k]
+    IND_OVERRIDE_TAG = "_ind" + hashlib.sha1(",".join(sorted(IND_TEST_KERNELS)).encode()).hexdigest()[:8]
 
 SPLIT_SEED = 123
 VAL_RATIO_IN_TRAIN_KERNELS = 0.15
