@@ -25,6 +25,7 @@ build_graph_assets / harp's LazyHarpDataset construction) directly --
 does not reimplement feature engineering.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -262,6 +263,10 @@ def evaluate_kernel(kernel, pairs, model, assets, encoders, device, needs_struct
             "sign_match": (pred_delta >= 0) == (true_delta >= 0),
             "abs_rel_error": abs(pred_delta - true_delta) / (abs(true_delta) + 1e-6),
             "is_ind": is_ind,
+            "pred_from": pred_from, "pred_to": pred_to,
+            "from_key": hashlib.md5(point_key(pair["from_point"]).encode()).hexdigest()[:12],
+            "to_key": hashlib.md5(point_key(pair["to_point"]).encode()).hexdigest()[:12],
+            "from_perf": pair.get("from_perf"), "to_perf": pair.get("to_perf"),
         })
     return results
 

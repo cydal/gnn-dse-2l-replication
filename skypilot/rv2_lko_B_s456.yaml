@@ -1,0 +1,52 @@
+resources:
+  accelerators: T4:1
+  use_spot: true
+  disk_size: 100
+
+setup: |
+  set -euo pipefail
+  sudo apt-get update -y && sudo apt-get install -y git awscli
+  if [ -d repo/.git ]; then
+    cd repo
+    git fetch origin
+    git checkout phase1.5-input-representation
+    git reset --hard origin/phase1.5-input-representation
+  else
+    git clone -b phase1.5-input-representation https://github.com/cydal/gnn-dse-2l-replication.git repo
+    cd repo
+  fi
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install -r code/requirements.txt
+  mkdir -p data/data cache notes
+  aws s3 sync s3://chip-design-phase1-699027953666/data/hlsyn_designs/ data/data/
+  aws s3 cp s3://chip-design-phase1-699027953666/notes/pragma_pairs_v18.json notes/
+  aws s3 cp s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed456_lko_B_s456.pt cache/ || true
+
+run: |
+  set -euo pipefail
+  cd repo
+  source venv/bin/activate
+  export GNN_DSE_IND_KERNELS=2mm,aes,atax,gemver-medium,spmv-crs,symm
+  cd code/gnn_dse
+  ( while true; do
+      sleep 180
+      aws s3 cp ../../cache/ckpt_regression_seed456_lko_B_s456.pt s3://chip-design-phase1-699027953666/cache/ckpt_regression_seed456_lko_B_s456.pt --quiet 2>/dev/null || true
+    done ) &
+  SYNC_PID=$!
+  python train.py --task regression --split_seed 456 --epochs 1000 \
+    --run_tag lko_B_s456 --eval_adaptation --no_wandb --checkpoint_every 5 \
+    --out ../../notes/results_lko_B_s456.json \
+    2>&1 | tee ../../notes/train_lko_B_s456.log
+  kill $SYNC_PID 2>/dev/null || true
+  cd phase2
+  python eval_delta_accuracy.py --checkpoint ../../../notes/best_model_regression_seed456_lko_B_s456_selected_by_val.pt --validate \
+    2>&1 | tee ../../../notes/lko_B_s456_validate.log
+  python eval_delta_accuracy.py --checkpoint ../../../notes/best_model_regression_seed456_lko_B_s456_selected_by_val.pt \
+    --pairs ../../../notes/pragma_pairs_v18.json --out ../../../notes/delta_accuracy_lko_B_s456.json \
+    --dump_raw ../../../notes/delta_accuracy_raw_lko_B_s456.json \
+    2>&1 | tee ../../../notes/lko_B_s456_eval.log
+  cd ../../..
+  for x in cache/ckpt_regression_seed456_lko_B_s456.pt; do aws s3 cp $x s3://chip-design-phase1-699027953666/cache/; done
+  for x in notes/best_model_regression_seed456_lko_B_s456_selected_by_val.pt notes/results_lko_B_s456.json notes/train_lko_B_s456.log notes/lko_B_s456_validate.log notes/lko_B_s456_eval.log notes/delta_accuracy_lko_B_s456.json notes/delta_accuracy_raw_lko_B_s456.json; do aws s3 cp $x s3://chip-design-phase1-699027953666/notes/; done
