@@ -247,3 +247,11 @@ YAMLs live in `chip_design/eda-gym/skypilot/` (separate repo dir; same sky CLI/v
 Same command starts and resumes (periodic S3 ckpt sync). Fold B canary confirmed override works (ind_test=1483 vs original 1479). All clusters `-i 15 --down`; tear down by name.
 
 **LKO-CV status 2026-12-19 ~04:20 UTC: COMPLETE.** lko-adapt456-magdc (relaunched once; first launch died with the shell that started it), lko-cv-fold-b/c SUCCEEDED, lko-cv-fold-d preempted once and relaunched (resumed from S3 ckpt). All clusters down. Est. cost ~$1.5-2. Lesson: launch each `sky launch` from its own run_in_background call, not a shell `&` inside one call; `aws s3 cp --quiet` can hide a failed download (verify file sizes). Results: paper/lko_cv_analysis_output.txt.
+
+## ROBUSTNESS-v2 (2026-12-20/21) — 12 jobs, all complete
+YAMLs `rv2_*.yaml` (lko_{B,C,D}_s{456,789}, dcl_{B,C,D}, fam_G{1,2,3}); clusters named `rv2-<tag>`; all `-i 15 --down`, launched one per background call.
+- 5 genuine spot preemptions (dcl_B/C/D, lko_D_s789, lko_C_s789); each resumed from the S3 ckpt after an identical relaunch. Spot capacity in us-west-2/eu-north-1 was fine for 6-8 concurrent T4s.
+- **Don't assume preemption — read the log.** fam_G3 looked "preempted" three times but was actually crashing at the end of training: `--eval_adaptation` asserts >=20 adaptation points per Ind kernel and `md` has 7. Fix: drop `--eval_adaptation` for folds containing `md` (the estimands are zero-shot; deviation DEV-1 in paper/prereg/ROBUSTNESS-v2.md).
+- **A crashed job can stay RUNNING forever**: the background S3-sync subshell loop (`( while true; ... ) &`) keeps the job alive after `set -e` aborts the main command, so the job shows RUNNING for hours, `-i 15 --down` never fires and a relaunched job on the same cluster stays PENDING. Check `sky queue <cluster>` and `sky logs --no-follow`; `sky cancel <cluster> <id>`. Better: `trap 'kill $SYNC_PID' EXIT` in the YAML.
+- Raw-dump files ~13 MB each; verify sizes after `aws s3 cp` (no `--quiet`).
+- Cost: ~20 cluster-runs (incl. relaunches) at ~$0.2/h spot T4 over ~10 h wall clock, roughly within the $6-8 estimate (not itemised from billing).
