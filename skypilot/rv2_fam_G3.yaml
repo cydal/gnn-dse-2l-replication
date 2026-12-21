@@ -36,7 +36,7 @@ run: |
     done ) &
   SYNC_PID=$!
   python train.py --task regression --split_seed 123 --epochs 1000 \
-    --run_tag fam_G3 --eval_adaptation --no_wandb --checkpoint_every 5 \
+    --run_tag fam_G3 --no_wandb --checkpoint_every 5 \
     --out ../../notes/results_fam_G3.json \
     2>&1 | tee ../../notes/train_fam_G3.log
   kill $SYNC_PID 2>/dev/null || true
